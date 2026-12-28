@@ -34,8 +34,8 @@ class View : public litehtml::document_container {
                 size_t a = i + s + 6, b = html.find(html[a - 1], a);
                 std::string url = b < open ? resolve(base, html.substr(a, b - a)) : "";
                 if (!url.empty() && !blocked(url) && url.find_first_of("\"<>") == std::string::npos)
-                    box = "<a href=\"" + url + "\" style=\"display:block;border:2px solid #1478c8;padding:16px;margin:8px 0\">"
-                          "Ouvrir le cadre : " + url.substr(0, 70) + "</a>";
+                    box = "<a href=\"" + url + "\" style=\"display:block;border:2px solid #1478c8;padding:16px;margin:8px 0\">" +
+                          tr("Open frame: ", "Ouvrir le cadre : ") + url.substr(0, 70) + "</a>";
             }
             html.replace(i, end - i, box);
             low.replace(i, end - i, box);

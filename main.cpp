@@ -14,7 +14,7 @@
 #include <string>
 #include <vector>
 
-#define APP_VERSION "b0.018" // a augmenter a chaque mise a jour
+#define APP_VERSION "b0.020" // a augmenter a chaque mise a jour
 static const char *HOME_URL = "https://example.com/";
 static const size_t MAX_PAGE = 2 * 1024 * 1024;
 static const size_t WIDTH = 76, ROWS = 18;
@@ -167,6 +167,34 @@ static bool blocked(const std::string &url) {
 }
 
 static Page load(const std::string &target);
+static bool french = false;
+static const char *tr(const char *en, const char *fr) { return french ? fr : en; }
+
+// Journal : sd:/wiiu/wwwiiu/logs/log.txt (les adresses sont notees sans leurs parametres)
+static std::string logFile() {
+    if (!WHBMountSdCard()) return "";
+    std::string dir = std::string(WHBGetSdCardMountPath()) + "/wiiu/wwwiiu";
+    mkdir(dir.c_str(), 0777);
+    dir += "/logs";
+    mkdir(dir.c_str(), 0777);
+    return dir + "/log.txt";
+}
+static void logLine(const std::string &msg) {
+    std::string file = logFile();
+    struct stat st;
+    bool big = stat(file.c_str(), &st) == 0 && st.st_size > 200 * 1024;
+    FILE *f = fopen(file.c_str(), big ? "w" : "a");
+    if (!f) return;
+    char when[24] = "";
+    time_t now = time(nullptr);
+    if (tm *local = localtime(&now)) strftime(when, sizeof when, "%Y-%m-%d %H:%M:%S", local);
+    fprintf(f, "%s %s\n", when, msg.c_str());
+    fclose(f);
+}
+struct Addon { std::string file, name, desc; bool installed; };
+static std::vector<Addon> addons;
+static std::string addonError;
+
 static std::string pendingPost; // formulaire a envoyer avec la prochaine page
 static std::string cookieFile();
 
@@ -244,14 +272,16 @@ static bool validAddon(const std::string &n) {
 
 // Page "Workshop". Les liens wbu.local sont des actions internes, jamais telecharges.
 static Page workshop(const std::string &action) {
-    Page p{"workshop", "<meta charset=utf-8><h1>Workshop</h1>"};
+    Page p{"workshop", ""};
+    addons.clear();
+    addonError.clear();
     std::vector<std::string> conf = readLines(std::string(WHBMountSdCard() ? WHBGetSdCardMountPath() : "") +
                                               "/wiiu/wwwiiu/addons-url.txt");
     // le fichier sur la carte SD, s'il existe, remplace l'adresse par defaut
     std::string site = conf.empty() ? "https://wwwiiu.18112012.xyz/addons" : conf[0];
     while (!site.empty() && (site.back() == '/' || site.back() == ' ')) site.pop_back();
     if (site.compare(0, 8, "https://") != 0) {
-        p.html += "<p>Mets l'adresse https de ton site dans wiiu/wiibrowseU-workshop.txt</p>";
+        addonError = tr("Invalid add-ons address", "Adresse des add-ons invalide");
         return p;
     }
     size_t slash = action.find('/');
@@ -265,7 +295,8 @@ static Page workshop(const std::string &action) {
             if (code.empty() || code[0] == '<') code = load(site + "/" + name).html;
             FILE *f = code.empty() || code[0] == '<' ? nullptr : fopen(file.c_str(), "w");
             if (f) { fwrite(code.data(), 1, code.size(), f); fclose(f); }
-            else p.html += "<p>Installation impossible</p>";
+            else addonError = tr("Install failed", "Installation impossible");
+            logLine("addon " + name + (addonError.empty() ? " installed" : " failed"));
         }
     }
     // addons.txt : une ligne par addon, fichier.js|Nom|Description
@@ -282,18 +313,18 @@ static Page workshop(const std::string &action) {
         FILE *f = fopen((addonDir() + "/" + file).c_str(), "r");
         bool has = f != nullptr;
         if (f) fclose(f);
-        p.html += "<h3>" + name + "</h3><p>" + desc + "</p><p><a href=\"https://wbu.local/" +
-                  (has ? "remove/" : "install/") + file + "\">" + (has ? "Desinstaller" : "Installer") + "</a></p>";
+        addons.push_back({file, name, desc, has});
     }
+    if (addons.empty() && addonError.empty()) addonError = tr("No add-on found", "Aucun add-on trouvé");
     return p;
 }
 
 static Page load(const std::string &target) {
     if (target.find("wbu.local") != std::string::npos) return Page{target, ""};
-    if (target == "favoris") return listPage("favoris", "Mes favoris", readLines(favFile()));
+    if (target == "favoris") return listPage("favoris", tr("Favorites", "Favoris"), readLines(favFile()));
     if (target == "historique") {
         std::vector<std::string> h = readLines(histFile());
-        return listPage("historique", "Historique", std::vector<std::string>(h.rbegin(), h.rend()));
+        return listPage("historique", tr("History", "Historique"), std::vector<std::string>(h.rbegin(), h.rend()));
     }
     const std::string url = direct(target);
     if (blocked(url)) return Page{url, ""};
@@ -331,20 +362,22 @@ static Page load(const std::string &target) {
         body.swap(converted);
     }
     curl_easy_cleanup(curl);
+    if (res != CURLE_OK) logLine("error " + url.substr(0, url.find('?')) + " : " + curl_easy_strerror(res));
     // CURLE_WRITE_ERROR : page tronquee a MAX_PAGE, on affiche ce qu'on a.
     if (res != CURLE_OK && res != CURLE_WRITE_ERROR) {
-        page.html = std::string("<p>Erreur : ") + curl_easy_strerror(res) + "</p>";
+        page.html = std::string("<p class=err>") + tr("Error: ", "Erreur : ") + curl_easy_strerror(res) + "</p>";
         return page;
     }
     if (body.find("challenge-platform") != std::string::npos && body.find("Just a moment") != std::string::npos)
-        body = "<meta charset=utf-8><h1>Vérification non prise en charge</h1><p>Ce site demande une vérification "
-               "anti-robots. Ouvre-le sur ton téléphone ou ton PC.</p>";
+        body = std::string("<meta charset=utf-8><h1>") + tr("Unsupported check", "Vérification non prise en charge") + "</h1><p>" +
+               tr("This site requires an anti-bot check. Open it on your phone or PC.",
+                  "Ce site demande une vérification anti-robots. Ouvre-le sur ton téléphone ou ton PC.") + "</p>";
     page.html = body;
     return page;
 }
 
 static Page downloads() {
-    Page p{"downloads", "<meta charset=utf-8><h1>Downloads</h1><p>Dossier : wiiu/wwwiiu/download</p><ul>"};
+    Page p{"downloads", std::string("<meta charset=utf-8><h1>") + tr("Downloads", "Téléchargements") + "</h1><p>wiiu/wwwiiu/download</p><ul>"};
     if (!WHBMountSdCard()) return p;
     std::string dir = std::string(WHBGetSdCardMountPath()) + "/wiiu/wwwiiu";
     mkdir(dir.c_str(), 0777);
@@ -368,6 +401,7 @@ static std::string settingsFile() {
 }
 
 // Cree les dossiers et recupere les fichiers des anciennes versions
+static int savedMusic = -1;
 static void setupFolders() {
     if (!WHBMountSdCard()) return;
     std::string w = std::string(WHBGetSdCardMountPath()) + "/wiiu/";
@@ -377,31 +411,74 @@ static void setupFolders() {
     rename((w + "wiibrowseU-historique.txt").c_str(), (w + "wwwiiu/history.txt").c_str());
     rename((w + "wiibrowseU/cookies.txt").c_str(), cookieFile().c_str());
     for (const std::string &l : readLines(settingsFile()))
+        {
         if (l == "search=duckduckgo") useGoogle = false;
+        if (l == "lang=fr") french = true;
+        if (l == "music=on") savedMusic = 1;
+        if (l == "music=off") savedMusic = 0;
+    }
 }
 
-static Page settings() {
-    return Page{"parametres", std::string("<meta charset=utf-8><h1>Paramètres</h1>") +
-        "<p><a href=https://wbu.local/set/engine>Recherche : " + (useGoogle ? "Google" : "DuckDuckGo") + "</a></p>" +
-        "<p><a href=https://wbu.local/set/cookies>Effacer les cookies</a></p>" +
-        "<p><a href=https://wbu.local/set/clear>Effacer l'historique</a></p>" +
-        "<p><p>wwwiiu " APP_VERSION "</p>"};
+static int settingsTab = 0;
+static int musicSetting = -1; // -1 : pas encore demande, 0 : non, 1 : oui
+
+static void saveSettings() {
+    writeLines(settingsFile(), {useGoogle ? "search=google" : "search=duckduckgo", french ? "lang=fr" : "lang=en",
+                               musicSetting == 1 ? "music=on" : musicSetting == 0 ? "music=off" : "music=ask"});
 }
 
-// Navigation demandee par l'utilisateur : pages internes et actions comprises
+// Elements des ecrans Settings et Add-ons. kind : 0 texte, 1 bouton, 2 bouton choisi, 3 installer
+struct Widget { SDL_Rect r; std::string label, action; int kind; };
+
+static std::vector<Widget> widgets(const std::string &url, int x, int w, int scroll) {
+    std::vector<Widget> out;
+    int left = x + 40, width = w - 80;
+    auto add = [&](int dx, int y, int ww, int h, const std::string &label, const std::string &action, int kind) {
+        out.push_back({{left + dx, 80 + y - scroll, ww, h}, label, action, kind});
+    };
+    if (url == "parametres") {
+        add(0, 24, width, 40, tr("Settings", "Paramètres"), "", 0);
+        const char *tabs[] = {tr("General", "Général"), tr("Language", "Langue"), tr("Data", "Données")};
+        for (int i = 0; i < 3; i++)
+            add(i * (width / 3), 80, width / 3 - 12, 70, tabs[i], "tab" + std::to_string(i), i == settingsTab ? 2 : 1);
+        if (settingsTab == 0) {
+            add(0, 190, width, 40, tr("Search engine", "Moteur de recherche"), "", 0);
+            add(0, 240, width / 2 - 12, 70, "Google", "google", useGoogle ? 2 : 1);
+            add(width / 2, 240, width / 2 - 12, 70, "DuckDuckGo", "ddg", useGoogle ? 1 : 2);
+            add(0, 350, width, 40, tr("Background music", "Musique de fond"), "", 0);
+            add(0, 400, width / 2 - 12, 70, tr("On", "Oui"), "music1", musicSetting == 1 ? 2 : 1);
+            add(width / 2, 400, width / 2 - 12, 70, tr("Off", "Non"), "music0", musicSetting == 1 ? 1 : 2);
+            add(0, 500, width, 40, "wwwiiu " APP_VERSION, "", 0);
+        } else if (settingsTab == 1) {
+            add(0, 200, width, 70, "English", "en", french ? 1 : 2);
+            add(0, 290, width, 70, "Français", "fr", french ? 2 : 1);
+        } else {
+            add(0, 200, width, 70, tr("Clear history", "Effacer l'historique"), "history", 1);
+            add(0, 290, width, 70, tr("Clear cookies", "Effacer les cookies"), "cookies", 1);
+            add(0, 380, width, 70, tr("Clear logs", "Effacer les journaux"), "logs", 1);
+        }
+    } else if (url == "workshop") {
+        add(0, 24, width, 40, "Add-ons", "", 0);
+        if (!addonError.empty()) add(0, 80, width, 40, addonError, "", 0);
+        int y = 130;
+        for (const Addon &a : addons) {
+            add(0, y, width - 260, 36, a.name, "", 0);
+            add(0, y + 40, width - 260, 36, a.desc.substr(0, 55), "", 0);
+            add(width - 240, y + 4, 240, 70, a.installed ? tr("Remove", "Retirer") : tr("Install", "Installer"),
+                std::string("https://wbu.local/") + (a.installed ? "remove/" : "install/") + a.file, a.installed ? 1 : 3);
+            y += 110;
+        }
+    }
+    return out;
+}
+
+// Navigation demandee par l'utilisateur : pages internes comprises
 static Page navigate(const std::string &target) {
     if (target == "downloads") return downloads();
-    if (target == "parametres") return settings();
+    if (target == "parametres") return Page{"parametres", ""};
     if (target == "workshop") return workshop("");
-    if (target == "https://wbu.local/set/adblock") { adblock = !adblock; return settings(); }
-    if (target == "https://wbu.local/set/engine") {
-        useGoogle = !useGoogle;
-        writeLines(settingsFile(), {useGoogle ? "search=google" : "search=duckduckgo"});
-        return settings();
-    }
-    if (target == "https://wbu.local/set/cookies") { remove(cookieFile().c_str()); return settings(); }
-    if (target == "https://wbu.local/set/clear") { writeLines(histFile(), {}); return settings(); }
     if (target.compare(0, 18, "https://wbu.local/") == 0) return workshop(target.substr(18));
+    logLine("page " + target.substr(0, target.find('?')));
     return load(target);
 }
 
@@ -550,9 +627,26 @@ int main() {
     const SDL_Rect menuButton = {8, 6, 68, 68}, backButton = {84, 10, 80, 60}, forwardButton = {170, 10, 80, 60},
         reloadButton = {268, 10, 80, 60}, httpsButton = {366, 10, 76, 60}, addressBar = {452, 10, 450, 60},
         trashButton = {912, 10, 70, 60}, starButton = {990, 10, 80, 60};
-    const std::vector<Button> menu = {{{16, 100, 268, 70}, "Favorites"}, {{16, 182, 268, 70}, "History"},
-        {{16, 264, 268, 70}, "Add-ons"}, {{16, 346, 268, 70}, "Downloads"}, {{16, 428, 268, 70}, "Settings"}};
+    std::vector<Button> menu = {{{16, 100, 268, 70}, ""}, {{16, 182, 268, 70}, ""},
+        {{16, 264, 268, 70}, ""}, {{16, 346, 268, 70}, ""}, {{16, 428, 268, 70}, ""}};
     setupFolders();
+    logLine("start wwwiiu " APP_VERSION);
+    musicSetting = savedMusic;
+    // Musique de fond : le morceau est remis dans la file quand il se termine
+    SDL_InitSubSystem(SDL_INIT_AUDIO);
+    SDL_AudioSpec spec;
+    Uint8 *song = nullptr;
+    Uint32 songSize = 0;
+    SDL_AudioDeviceID speaker = 0;
+    if (SDL_LoadWAV("/vol/content/music.wav", &spec, &song, &songSize))
+        speaker = SDL_OpenAudioDevice(nullptr, 0, &spec, nullptr, 0);
+    if (!speaker) logLine(std::string("music unavailable: ") + SDL_GetError());
+    bool siteHasSound = false; // passera a true quand une page jouera du son (videos, plus tard)
+    const SDL_Rect yesButton = {370, 400, 250, 80}, noButton = {660, 400, 250, 80};
+    auto chooseMusic = [&](bool on) {
+        musicSetting = on ? 1 : 0;
+        saveSettings();
+    };
     SDL_Texture *logo = IMG_LoadTexture_RW(ren, SDL_RWFromConstMem(LOGO_PNG, sizeof LOGO_PNG), 1);
     bool cleared = false; // barre d'adresse videe avec la poubelle
     static View view;
@@ -599,7 +693,10 @@ int main() {
     };
     auto scroll = [&](int n) {
         scrollY += n;
-        if (scrollY > view.maxScroll()) scrollY = view.maxScroll();
+        int max = view.maxScroll();
+        for (const Widget &it : widgets(page.url, 0, 980, 0))
+            if (it.r.y + it.r.h - 700 > max) max = it.r.y + it.r.h - 700;
+        if (scrollY > max) scrollY = max;
         if (scrollY < 0) scrollY = 0;
     };
     bool field = false; // le clavier remplit un champ de la page
@@ -611,6 +708,11 @@ int main() {
         SDL_StartTextInput();
     };
     auto tap = [&](int x, int y) {
+        if (musicSetting < 0) { // question du premier lancement
+            if (inside(yesButton, x, y)) chooseMusic(true);
+            else if (inside(noButton, x, y)) chooseMusic(false);
+            return;
+        }
         if (menuOpen && x < 300 && y >= 80) {
             const char *targets[] = {"favoris", "historique", "workshop", "downloads", "parametres"};
             for (size_t i = 0; i < menu.size(); i++)
@@ -631,19 +733,36 @@ int main() {
             if (page.url.compare(0, 4, "http") == 0) {
                 bool ok = toggleFavorite(page.url);
                 fav = isFavorite(page.url);
-                notice = !ok ? "Échec du favori" : fav ? "Favori ajouté" : "Favori retiré";
+                notice = !ok ? tr("Favorite failed", "Échec du favori") : fav ? tr("Added to favorites", "Favori ajouté") : tr("Removed from favorites", "Favori retiré");
                 noticeEnd = SDL_GetTicks() + 2000;
             }
         }
         else if (inside(addressBar, x, y)) openKeyboard();
         else {
+            if (page.url == "parametres" || page.url == "workshop") {
+                for (const Widget &it : widgets(page.url, menuOpen ? 300 : 0, menuOpen ? 980 : 1280, scrollY)) {
+                    if (it.action.empty() || y < 80 || !inside(it.r, x, y)) continue;
+                    const std::string &a = it.action;
+                    if (a.compare(0, 3, "tab") == 0) { settingsTab = a[3] - '0'; scrollY = 0; }
+                    else if (a == "google" || a == "ddg") { useGoogle = a == "google"; saveSettings(); }
+                    else if (a == "music0" || a == "music1") chooseMusic(a == "music1");
+        else if (a == "en" || a == "fr") { french = a == "fr"; saveSettings(); }
+                    else if (a == "history" || a == "cookies" || a == "logs") {
+                        std::string file = a == "history" ? histFile() : a == "cookies" ? cookieFile() : logFile();
+                        remove(file.c_str());
+                        notice = tr("Cleared", "Effacé");
+                        noticeEnd = SDL_GetTicks() + 1500;
+                    } else { next = a; remember = false; }
+                    return;
+                }
+                return;
+            }
             next = view.click(x, y, scrollY);
             if (view.wantsText) openField();
             // seule la page Workshop a le droit d'installer des addons
-            if (next.compare(0, 18, "https://wbu.local/") == 0) {
+            if (next.compare(0, 18, "https://wbu.local/") == 0) { // jamais depuis une page web
+                next.clear();
                 pendingPost.clear();
-                if (page.url != "workshop" && page.url != "parametres") next.clear();
-                else remember = false;
             }
         }
     };
@@ -666,6 +785,11 @@ int main() {
                 if (!dragged) tap(e.tfinger.x * 1280, e.tfinger.y * 720);
             } else if (e.type == SDL_CONTROLLERBUTTONDOWN) {
                 int b = e.cbutton.button;
+                if (musicSetting < 0) {
+                    if (b == SDL_CONTROLLER_BUTTON_A) chooseMusic(true);
+                    if (b == SDL_CONTROLLER_BUTTON_B) chooseMusic(false);
+                    continue;
+                }
                 int dx = b == SDL_CONTROLLER_BUTTON_DPAD_RIGHT ? 1 : b == SDL_CONTROLLER_BUTTON_DPAD_LEFT ? -1 : 0;
                 int dy = b == SDL_CONTROLLER_BUTTON_DPAD_DOWN ? 1 : b == SDL_CONTROLLER_BUTTON_DPAD_UP ? -1 : 0;
                 if (b == SDL_CONTROLLER_BUTTON_Y) shot = true;
@@ -707,6 +831,21 @@ int main() {
 
         background();
         view.paint(scrollY);
+        if (page.url == "parametres" || page.url == "workshop") {
+            int x0 = menuOpen ? 300 : 0, w0 = menuOpen ? 980 : 1280;
+            grad({x0, 80, w0, 640}, {244, 251, 255, 255}, {200, 230, 250, 255}, 0);
+            for (const Widget &it : widgets(page.url, x0, w0, scrollY)) {
+                if (it.kind == 0) { text(it.label, it.r.x, it.r.y + 4, INK); continue; }
+                glossy(it.r, it.kind == 2);
+                centered(it.label, it.r, INK);
+                if (it.kind == 3) { // fleche de telechargement
+                    SDL_SetRenderDrawColor(ren, 20, 100, 190, 255);
+                    int cx = it.r.x + 30, cy = it.r.y + 35;
+                    thick(cx, cy - 18, cx, cy + 6); thick(cx - 10, cy - 4, cx, cy + 7);
+                    thick(cx + 10, cy - 4, cx, cy + 7); thick(cx - 14, cy + 16, cx + 14, cy + 16);
+                }
+            }
+        }
         grad({0, 0, 1280, 80}, {255, 255, 255, 255}, {170, 215, 245, 255}, 0);
         if (logo) SDL_RenderCopy(ren, logo, nullptr, &menuButton);
         for (const SDL_Rect &r : {backButton, forwardButton, reloadButton, httpsButton, addressBar, trashButton}) glossy(r, false);
@@ -722,7 +861,7 @@ int main() {
         thick(947, 34, 947, 52);
         glossy(starButton, false);
         starIcon(1030, 41, fav);
-        if (!cleared) text(page.url.substr(0, 30), addressBar.x + 14, addressBar.y + 15, INK);
+        if (!cleared && page.url.compare(0, 4, "http") == 0) text(page.url.substr(0, 30), addressBar.x + 14, addressBar.y + 15, INK);
         char date[16] = "";
         time_t now = time(nullptr);
         if (tm *local = localtime(&now)) strftime(date, sizeof date, "%d/%m/%Y", local);
@@ -730,21 +869,38 @@ int main() {
         centered(APP_VERSION, {1080, 42, 196, 32}, BLUE);
         if (menuOpen) {
             grad({0, 80, 300, 640}, {240, 250, 255, 255}, {170, 215, 245, 255}, 0);
+            const char *names[] = {tr("Favorites", "Favoris"), tr("History", "Historique"), "Add-ons",
+                tr("Downloads", "Téléchargements"), tr("Settings", "Paramètres")};
+            for (size_t i = 0; i < menu.size(); i++) menu[i].label = names[i];
             for (const Button &b : menu) { glossy(b.r, false); centered(b.label, b.r, INK); }
         }
         if (shot) {
-            notice = screenshot() ? "Capture enregistrée" : "Échec de la capture";
+            notice = screenshot() ? tr("Screenshot saved", "Capture enregistrée") : tr("Screenshot failed", "Échec de la capture");
             noticeEnd = SDL_GetTicks() + 2000;
             shot = false;
         } else if (SDL_GetTicks() < noticeEnd) {
             glossy({440, 620, 400, 70}, true);
             centered(notice, {440, 620, 400, 70}, INK);
         }
+        if (musicSetting < 0) {
+            grad({0, 80, 1280, 640}, {20, 40, 70, 180}, {20, 40, 70, 180}, 0);
+            grad({310, 220, 660, 300}, {245, 252, 255, 255}, {180, 220, 248, 255}, 28);
+            centered(tr("Play background music?", "Activer la musique de fond ?"), {310, 270, 660, 60}, INK);
+            glossy(yesButton, false);
+            centered(tr("Yes (A)", "Oui (A)"), yesButton, INK);
+            glossy(noButton, false);
+            centered(tr("No (B)", "Non (B)"), noButton, INK);
+        }
+        if (speaker) {
+            bool play = musicSetting == 1 && !siteHasSound;
+            if (play && SDL_GetQueuedAudioSize(speaker) < songSize / 2) SDL_QueueAudio(speaker, song, songSize);
+            SDL_PauseAudioDevice(speaker, play ? 0 : 1);
+        }
         SDL_RenderPresent(ren);
 
         if (!next.empty()) {
             glossy({440, 320, 400, 80}, false);
-            centered("Chargement...", {440, 320, 400, 80}, INK);
+            centered(tr("Loading...", "Chargement..."), {440, 320, 400, 80}, INK);
             SDL_RenderPresent(ren);
             if (remember && next != page.url) {
                 history.push_back(page.url);
@@ -762,6 +918,8 @@ int main() {
         }
     }
 
+    if (speaker) SDL_CloseAudioDevice(speaker);
+    SDL_FreeWAV(song);
     curl_global_cleanup();
     TTF_CloseFont(font);
     TTF_Quit();

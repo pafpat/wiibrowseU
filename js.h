@@ -59,7 +59,7 @@ static JSValue download(JSContext *c, JSValueConst, int, JSValueConst *a) {
     std::string url = resolve(base, str(c, a[0]));
     if (url.empty()) return JS_NULL;
     std::string body = load(url).html;
-    if (body.compare(0, 10, "<p>Erreur ") == 0) return JS_NULL;
+    if (body.compare(0, 13, "<p class=err>") == 0) return JS_NULL;
     return JS_NewStringLen(c, body.data(), body.size());
 }
 
@@ -149,7 +149,11 @@ function __runQueue() {
 
 static void eval(JSContext *c, const std::string &code) {
     JSValue v = JS_Eval(c, code.c_str(), code.size(), "page", JS_EVAL_TYPE_GLOBAL);
-    if (JS_IsException(v)) JS_FreeValue(c, JS_GetException(c));
+    if (JS_IsException(v)) {
+        JSValue error = JS_GetException(c);
+        logLine("js " + str(c, error).substr(0, 200));
+        JS_FreeValue(c, error);
+    }
     JS_FreeValue(c, v);
 }
 
