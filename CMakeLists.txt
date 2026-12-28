@@ -49,6 +49,7 @@ target_link_libraries(wwwiiu qjs litehtml ${SDL_STATIC_LIBRARIES} ${CURL_STATIC_
 wut_create_rpx(wwwiiu)
 wut_create_wuhb(wwwiiu
     CONTENT "${CMAKE_SOURCE_DIR}/content"
+    ICON "${CMAKE_SOURCE_DIR}/icon.png"
     NAME "wwwiiu"
     SHORTNAME "wwwiiu"
     AUTHOR "Homebrew")

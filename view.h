@@ -5,7 +5,8 @@
 #include <map>
 #include "js.h"
 
-static const int VW = 1250, VH = 626; // taille de la zone de page (le "viewport")
+static int VX = 0, VW = 1280; // zone de la page
+static const int VH = 640; // taille de la zone de page (le "viewport")
 
 class View : public litehtml::document_container {
     std::map<std::pair<int, int>, TTF_Font *> fonts;
@@ -93,6 +94,12 @@ public:
     }
     int maxScroll() const { int h = doc ? (int) (float) doc->height() : 0; return h > height() ? h - height() : 0; }
 
+    void setArea(int x, int w) {
+        VX = x;
+        VW = w;
+        if (doc) doc->render(width());
+        drawn = -1;
+    }
     void setZoom(float z) {
         zoom = z;
         if (doc) doc->render(width());
@@ -100,7 +107,7 @@ public:
     }
 
     void paint(int scroll) {
-        if (!tex) tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_RGBA8888, SDL_TEXTUREACCESS_TARGET, VW, VH);
+        if (!tex) tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_RGBA8888, SDL_TEXTUREACCESS_TARGET, 1280, VH);
         if (scroll != drawn) { // on ne redessine que si la page a bouge
             SDL_SetRenderTarget(ren, tex);
             SDL_SetRenderDrawColor(ren, 255, 255, 255, 255);
@@ -112,14 +119,14 @@ public:
             SDL_SetRenderTarget(ren, nullptr);
             drawn = scroll;
         }
-        SDL_Rect d = {15, 86, VW, VH};
-        SDL_RenderCopy(ren, tex, nullptr, &d);
+        SDL_Rect part = {0, 0, VW, VH}, d = {VX, 80, VW, VH};
+        SDL_RenderCopy(ren, tex, &part, &d);
     }
     std::string click(int x, int y, int scroll) {
         clicked.clear();
-        if (doc && x >= 15 && x < 15 + VW && y >= 86 && y < 86 + VH) {
+        if (doc && x >= VX && x < VX + VW && y >= 80 && y < 80 + VH) {
             auto redraw = [](const litehtml::position &) {};
-            int px = (int) ((x - 15) / zoom), py = (int) ((y - 86) / zoom);
+            int px = (int) ((x - VX) / zoom), py = (int) ((y - 80) / zoom);
             doc->on_lbutton_down(px, py + scroll, px, py, redraw);
             doc->on_lbutton_up(px, py + scroll, px, py, redraw);
         }
