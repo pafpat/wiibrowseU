@@ -13,7 +13,7 @@
 #include <string>
 #include <vector>
 
-#define APP_VERSION "b0.007" // a augmenter a chaque mise a jour
+#define APP_VERSION "b0.013" // a augmenter a chaque mise a jour
 static const char *HOME_URL = "https://example.com/";
 static const size_t MAX_PAGE = 2 * 1024 * 1024;
 static const size_t WIDTH = 76, ROWS = 18;
@@ -106,12 +106,15 @@ static Page listPage(const std::string &id, const std::string &title, const std:
     return p;
 }
 
-// Adresse, ou recherche DuckDuckGo si ce n'en est pas une
+static bool useGoogle = true;
+
+// http:// ou https:// au debut : lien direct. Sinon : recherche.
 static std::string toUrl(const std::string &in) {
-    if (in.find("://") != std::string::npos) return in;
-    if (in.find(' ') == std::string::npos && in.find('.') != std::string::npos) return "https://" + in;
+    std::string start = in.substr(0, 8);
+    for (char &c : start) c = tolower((unsigned char) c);
+    if (start.compare(0, 7, "http://") == 0 || start == "https://") return in;
     char *q = curl_easy_escape(nullptr, in.c_str(), 0);
-    std::string url = std::string("https://lite.duckduckgo.com/lite/?q=") + (q ? q : "");
+    std::string url = std::string(useGoogle ? "https://www.google.com/search?q=" : "https://lite.duckduckgo.com/lite/?q=") + (q ? q : "");
     curl_free(q);
     return url;
 }
@@ -173,7 +176,8 @@ static Page workshop(const std::string &action) {
     Page p{"workshop", "<meta charset=utf-8><h1>Workshop</h1>"};
     std::vector<std::string> conf = readLines(std::string(WHBMountSdCard() ? WHBGetSdCardMountPath() : "") +
                                               "/wiiu/wiibrowseU-workshop.txt");
-    std::string site = conf.empty() ? "" : conf[0];
+    // le fichier sur la carte SD, s'il existe, remplace l'adresse par defaut
+    std::string site = conf.empty() ? "https://wbu.18112012.xyz/addons" : conf[0];
     while (!site.empty() && (site.back() == '/' || site.back() == ' ')) site.pop_back();
     if (site.compare(0, 8, "https://") != 0) {
         p.html += "<p>Mets l'adresse https de ton site dans wiiu/wiibrowseU-workshop.txt</p>";
@@ -186,6 +190,8 @@ static Page workshop(const std::string &action) {
         if (validAddon(name) && verb == "remove") remove(file.c_str());
         if (validAddon(name) && verb == "install") {
             std::string code = load(site + "/addons/" + name).html;
+            // sinon, l'addon est peut-etre a cote de addons.txt
+            if (code.empty() || code[0] == '<') code = load(site + "/" + name).html;
             FILE *f = code.empty() || code[0] == '<' ? nullptr : fopen(file.c_str(), "w");
             if (f) { fwrite(code.data(), 1, code.size(), f); fclose(f); }
             else p.html += "<p>Installation impossible</p>";
@@ -212,8 +218,7 @@ static Page workshop(const std::string &action) {
 }
 
 static Page load(const std::string &target) {
-    if (target == "workshop") return workshop("");
-    if (target.compare(0, 18, "https://wbu.local/") == 0) return workshop(target.substr(18));
+    if (target.find("wbu.local") != std::string::npos) return Page{target, ""};
     if (target == "favoris") return listPage("favoris", "Mes favoris", readLines(favFile()));
     if (target == "historique") {
         std::vector<std::string> h = readLines(histFile());
@@ -244,8 +249,48 @@ static Page load(const std::string &target) {
         page.html = std::string("<p>Erreur : ") + curl_easy_strerror(res) + "</p>";
         return page;
     }
+    if (body.find("challenge-platform") != std::string::npos && body.find("Just a moment") != std::string::npos)
+        body = "<meta charset=utf-8><h1>Vérification non prise en charge</h1><p>Ce site demande une vérification "
+               "anti-robots. Ouvre-le sur ton téléphone ou ton PC.</p>";
     page.html = body;
     return page;
+}
+
+static Page downloads() {
+    Page p{"downloads", "<meta charset=utf-8><h1>Downloads</h1><p>Dossier : wiiu/wiibrowseU/download</p><ul>"};
+    if (!WHBMountSdCard()) return p;
+    std::string dir = std::string(WHBGetSdCardMountPath()) + "/wiiu/wiibrowseU";
+    mkdir(dir.c_str(), 0777);
+    dir += "/download";
+    mkdir(dir.c_str(), 0777);
+    if (DIR *folder = opendir(dir.c_str())) {
+        while (dirent *e = readdir(folder)) {
+            std::string n = e->d_name;
+            if (n[0] != '.' && n.find('<') == std::string::npos) p.html += "<li>" + n + "</li>";
+        }
+        closedir(folder);
+    }
+    return p;
+}
+
+static Page settings() {
+    return Page{"parametres", std::string("<meta charset=utf-8><h1>Paramètres</h1>") +
+        "<p><a href=https://wbu.local/set/adblock>Bloqueur de pub : " + (adblock ? "oui" : "non") + "</a></p>" +
+        "<p><a href=https://wbu.local/set/engine>Recherche : " + (useGoogle ? "Google" : "DuckDuckGo") + "</a></p>" +
+        "<p><a href=https://wbu.local/set/clear>Effacer l'historique</a></p>" +
+        "<p><a href=" + HOME_URL + ">Page d'accueil</a></p><p>wiibrowseU " APP_VERSION "</p>"};
+}
+
+// Navigation demandee par l'utilisateur : pages internes et actions comprises
+static Page navigate(const std::string &target) {
+    if (target == "downloads") return downloads();
+    if (target == "parametres") return settings();
+    if (target == "workshop") return workshop("");
+    if (target == "https://wbu.local/set/adblock") { adblock = !adblock; return settings(); }
+    if (target == "https://wbu.local/set/engine") { useGoogle = !useGoogle; return settings(); }
+    if (target == "https://wbu.local/set/clear") { writeLines(histFile(), {}); return settings(); }
+    if (target.compare(0, 18, "https://wbu.local/") == 0) return workshop(target.substr(18));
+    return load(target);
 }
 
 struct Button { SDL_Rect r; std::string label; };
@@ -390,13 +435,11 @@ int main() {
     font = TTF_OpenFontRW(SDL_RWFromMem(data, size), 1, 26);
     if (!font) return 1;
 
-    const SDL_Rect menuButton = {10, 10, 80, 60}, backButton = {98, 10, 130, 60},
-        reloadButton = {236, 10, 80, 60}, addressBar = {324, 10, 560, 60}, starButton = {892, 10, 80, 60};
-    std::vector<Button> menu = {{{30, 105, 360, 70}, "Accueil"}, {{30, 185, 360, 70}, "Favoris"},
-        {{30, 265, 360, 70}, "Historique"}, {{30, 345, 360, 70}, "Effacer l'historique"},
-        {{30, 425, 360, 70}, "Bloqueur de pub : oui"},
-        {{30, 505, 360, 70}, "Workshop"},
-        {{30, 585, 360, 70}, "Fermer"}};
+    const SDL_Rect menuButton = {10, 10, 80, 60}, backButton = {98, 10, 80, 60},
+        forwardButton = {186, 10, 80, 60},
+        reloadButton = {274, 10, 80, 60}, addressBar = {362, 10, 522, 60}, starButton = {892, 10, 80, 60};
+    const std::vector<Button> menu = {{{30, 105, 360, 70}, "Favoris"}, {{30, 185, 360, 70}, "Historique"},
+        {{30, 265, 360, 70}, "Add-ons"}, {{30, 345, 360, 70}, "Downloads"}, {{30, 425, 360, 70}, "Paramètres"}};
     static View view;
     view.fontData = data;
     view.fontSize = size;
@@ -417,10 +460,24 @@ int main() {
     auto openKeyboard = [&]() { // clavier officiel de la Wii U
         typing = true;
         address.clear();
+        // le clavier s'ouvre avec l'adresse actuelle, pour la completer ou la corriger
+        std::string current = page.url.compare(0, 4, "http") == 0 ? page.url : "";
+        SDL_WiiUSetSWKBDInitialText(current.c_str());
         SDL_StartTextInput();
+    };
+    std::vector<std::string> ahead; // pages "suivantes"
+    bool goingForward = false;
+    float zoom = 1;
+    SDL_GameController *pad = nullptr;
+    auto forward = [&]() {
+        if (ahead.empty()) return;
+        next = ahead.back();
+        ahead.pop_back();
+        goingForward = true;
     };
     auto back = [&]() {
         if (history.empty()) return;
+        ahead.push_back(page.url);
         next = history.back();
         history.pop_back();
         remember = false;
@@ -433,28 +490,17 @@ int main() {
     auto tap = [&](int x, int y) {
         if (menuOpen) { // un appui hors du menu le ferme
             menuOpen = false;
-            if (inside(menu[0].r, x, y)) next = HOME_URL;
-            else if (inside(menu[1].r, x, y)) { next = "favoris"; }
-            else if (inside(menu[2].r, x, y)) next = "historique";
-            else if (inside(menu[3].r, x, y)) {
-                notice = writeLines(histFile(), {}) ? "Historique effacé" : "Échec de l'effacement";
-                noticeEnd = SDL_GetTicks() + 2000;
-                if (page.url == "historique") { next = "historique"; remember = false; }
-            }
-            else if (inside(menu[4].r, x, y)) {
-                adblock = !adblock;
-                menu[4].label = adblock ? "Bloqueur de pub : oui" : "Bloqueur de pub : non";
-                next = page.url;
-                remember = false;
-            }
-            else if (inside(menu[5].r, x, y)) next = "workshop";
+            const char *targets[] = {"favoris", "historique", "workshop", "downloads", "parametres"};
+            for (size_t i = 0; i < menu.size(); i++)
+                if (inside(menu[i].r, x, y)) next = targets[i];
             return;
         }
         if (inside(menuButton, x, y)) menuOpen = true;
         else if (inside(backButton, x, y)) back();
+        else if (inside(forwardButton, x, y)) forward();
         else if (inside(reloadButton, x, y)) { next = page.url; remember = false; }
         else if (inside(starButton, x, y)) {
-            if (page.url != "favoris" && page.url != "historique") {
+            if (page.url.compare(0, 4, "http") == 0) {
                 bool ok = toggleFavorite(page.url);
                 fav = isFavorite(page.url);
                 notice = !ok ? "Échec du favori" : fav ? "Favori ajouté" : "Favori retiré";
@@ -465,7 +511,10 @@ int main() {
         else {
             next = view.click(x, y, scrollY);
             // seule la page Workshop a le droit d'installer des addons
-            if (page.url != "workshop" && next.compare(0, 18, "https://wbu.local/") == 0) next.clear();
+            if (next.compare(0, 18, "https://wbu.local/") == 0) {
+                if (page.url != "workshop" && page.url != "parametres") next.clear();
+                else remember = false;
+            }
         }
     };
 
@@ -475,7 +524,7 @@ int main() {
             if (e.type == SDL_QUIT) running = false;
             else if (e.type == SDL_TEXTINPUT && typing) address += e.text.text;
             else if (typing && e.type != SDL_CONTROLLERDEVICEADDED) continue;
-            else if (e.type == SDL_CONTROLLERDEVICEADDED) SDL_GameControllerOpen(e.cdevice.which);
+            else if (e.type == SDL_CONTROLLERDEVICEADDED) pad = SDL_GameControllerOpen(e.cdevice.which);
             else if (e.type == SDL_FINGERDOWN) {
                 fingerY = dragY = e.tfinger.y * 720;
                 dragged = false;
@@ -490,6 +539,14 @@ int main() {
                 int dx = b == SDL_CONTROLLER_BUTTON_DPAD_RIGHT ? 1 : b == SDL_CONTROLLER_BUTTON_DPAD_LEFT ? -1 : 0;
                 int dy = b == SDL_CONTROLLER_BUTTON_DPAD_DOWN ? 1 : b == SDL_CONTROLLER_BUTTON_DPAD_UP ? -1 : 0;
                 if (b == SDL_CONTROLLER_BUTTON_Y) shot = true;
+                if (b == SDL_CONTROLLER_BUTTON_LEFTSHOULDER || b == SDL_CONTROLLER_BUTTON_RIGHTSHOULDER) {
+                    zoom += b == SDL_CONTROLLER_BUTTON_RIGHTSHOULDER ? 0.25f : -0.25f;
+                    zoom = zoom < 0.75f ? 0.75f : zoom > 2 ? 2 : zoom;
+                    view.setZoom(zoom);
+                    scroll(0);
+                    notice = "Zoom " + std::to_string((int) (zoom * 100)) + " %";
+                    noticeEnd = SDL_GetTicks() + 1500;
+                }
                 {
                     scroll(dy * 200);
                     if (b == SDL_CONTROLLER_BUTTON_B) { if (menuOpen) menuOpen = false; else back(); }
@@ -506,18 +563,28 @@ int main() {
             if (!address.empty()) next = toUrl(address);
         }
 
+        // Defilement fluide avec le stick gauche
+        if (pad && !typing && !menuOpen) {
+            int axis = SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_LEFTY);
+            if (abs(axis) > 8000) scroll(axis / 1200);
+        }
+
         background();
         grad({0, 0, 1280, 80}, {255, 255, 255, 220}, {170, 215, 245, 190}, 0);
         glossy(menuButton, menuOpen);
         houseIcon(50, 40);
         glossy(backButton, false);
-        centered("Retour", backButton, INK);
+        glossy(forwardButton, false);
+        SDL_SetRenderDrawColor(ren, 20, 100, 190, history.empty() ? 80 : 255);
+        thick(120, 40, 156, 40); thick(120, 40, 136, 24); thick(120, 40, 136, 56);
+        SDL_SetRenderDrawColor(ren, 20, 100, 190, ahead.empty() ? 80 : 255);
+        thick(244, 40, 208, 40); thick(244, 40, 228, 24); thick(244, 40, 228, 56);
         glossy(reloadButton, false);
-        reloadIcon(276, 40);
+        reloadIcon(314, 40);
         glossy(starButton, false);
         starIcon(932, 41, fav);
         glossy(addressBar, false);
-        text(page.url.substr(0, 38), addressBar.x + 16, addressBar.y + 15, INK);
+        text(page.url.substr(0, 35), addressBar.x + 16, addressBar.y + 15, INK);
         text("wiibrowseU", 992, 9, WHITE);
         text("wiibrowseU", 990, 7, BLUE);
         text(APP_VERSION, 992, 43, WHITE);
@@ -526,7 +593,7 @@ int main() {
             view.paint(scrollY);
         }
         if (menuOpen) {
-            grad({15, 90, 390, 580}, {240, 250, 255, 250}, {170, 215, 245, 250}, 24);
+            grad({15, 90, 390, 420}, {240, 250, 255, 250}, {170, 215, 245, 250}, 24);
             for (const Button &b : menu) { glossy(b.r, false); centered(b.label, b.r, INK); }
         }
         if (shot) {
@@ -543,8 +610,12 @@ int main() {
             glossy({440, 320, 400, 80}, false);
             centered("Chargement...", {440, 320, 400, 80}, INK);
             SDL_RenderPresent(ren);
-            if (remember && next != page.url) history.push_back(page.url);
-            page = load(next);
+            if (remember && next != page.url) {
+                history.push_back(page.url);
+                if (!goingForward) ahead.clear();
+            }
+            goingForward = false;
+            page = navigate(next);
             next.clear();
             remember = true;
             view.show(page);

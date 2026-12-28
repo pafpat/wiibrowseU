@@ -13,6 +13,9 @@ class View : public litehtml::document_container {
     std::string base, clicked;
     SDL_Texture *tex = nullptr;
     int drawn = -1;
+    float zoom = 1;
+    int width() const { return (int) (VW / zoom); }
+    int height() const { return (int) (VH / zoom); }
     std::map<std::string, SDL_Texture *> images;
 
     static SDL_Texture *decode(const std::string &d) {
@@ -57,14 +60,20 @@ public:
         const char *hide = adblock ? "ins.adsbygoogle, .adsbygoogle, .ad-banner, .ad-container, .advertisement, "
             "[id^=\"google_ads\"], [id^=\"div-gpt-ad\"] { display: none !important; }" : "";
         doc = litehtml::document::createFromString(page.html.c_str(), this, litehtml::master_css, hide);
-        if (doc) doc->render(VW);
+        if (doc) doc->render(width());
         if (doc && page.url.compare(0, 4, "http") == 0) {
             js::run(doc, base, page.html);
-            doc->render(VW); // les scripts ont pu modifier la page
+            doc->render(width()); // les scripts ont pu modifier la page
         }
         drawn = -1;
     }
-    int maxScroll() const { int h = doc ? (int) (float) doc->height() : 0; return h > VH ? h - VH : 0; }
+    int maxScroll() const { int h = doc ? (int) (float) doc->height() : 0; return h > height() ? h - height() : 0; }
+
+    void setZoom(float z) {
+        zoom = z;
+        if (doc) doc->render(width());
+        drawn = -1;
+    }
 
     void paint(int scroll) {
         if (!tex) tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_RGBA8888, SDL_TEXTUREACCESS_TARGET, VW, VH);
@@ -72,8 +81,10 @@ public:
             SDL_SetRenderTarget(ren, tex);
             SDL_SetRenderDrawColor(ren, 255, 255, 255, 255);
             SDL_RenderClear(ren);
-            litehtml::position clip(0, 0, VW, VH);
+            SDL_RenderSetScale(ren, zoom, zoom);
+            litehtml::position clip(0, 0, width(), height());
             if (doc) doc->draw(0, 0, -scroll, &clip);
+            SDL_RenderSetScale(ren, 1, 1);
             SDL_SetRenderTarget(ren, nullptr);
             drawn = scroll;
         }
@@ -84,8 +95,9 @@ public:
         clicked.clear();
         if (doc && x >= 15 && x < 15 + VW && y >= 86 && y < 86 + VH) {
             auto redraw = [](const litehtml::position &) {};
-            doc->on_lbutton_down(x - 15, y - 86 + scroll, x - 15, y - 86, redraw);
-            doc->on_lbutton_up(x - 15, y - 86 + scroll, x - 15, y - 86, redraw);
+            int px = (int) ((x - 15) / zoom), py = (int) ((y - 86) / zoom);
+            doc->on_lbutton_down(px, py + scroll, px, py, redraw);
+            doc->on_lbutton_up(px, py + scroll, px, py, redraw);
         }
         return clicked;
     }
@@ -221,13 +233,13 @@ public:
     }
     void set_clip(const litehtml::position &, const litehtml::border_radiuses &, bool, bool) {}
     void del_clip() {}
-    void get_viewport(litehtml::position &c) const override { c = litehtml::position(0, 0, VW, VH); }
+    void get_viewport(litehtml::position &c) const override { c = litehtml::position(0, 0, width(), height()); }
     litehtml::element::ptr create_element(const char *, const litehtml::string_map &,
                                           const litehtml::document::ptr &) override { return nullptr; }
     void get_media_features(litehtml::media_features &m) const override {
         m.type = litehtml::media_type_screen;
-        m.width = m.device_width = VW;
-        m.height = m.device_height = VH;
+        m.width = m.device_width = width();
+        m.height = m.device_height = height();
         m.color = 8;
         m.resolution = 96;
     }
