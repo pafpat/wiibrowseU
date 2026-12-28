@@ -18,6 +18,30 @@ class View : public litehtml::document_container {
     int height() const { return (int) (VH / zoom); }
     std::map<std::string, SDL_Texture *> images;
 
+    // Les iframes sont remplacees par un cadre cliquable qui ouvre leur contenu
+    std::string frames(std::string html) {
+        std::string low = html;
+        for (char &c : low) c = tolower((unsigned char) c);
+        for (size_t i = low.rfind("<iframe"); i != std::string::npos; i = i ? low.rfind("<iframe", i - 1) : std::string::npos) {
+            size_t open = low.find('>', i);
+            if (open == std::string::npos) continue;
+            size_t end = low.find("</iframe>", open);
+            end = end == std::string::npos ? open + 1 : end + 9;
+            std::string box, tag = low.substr(i, open - i);
+            size_t s = tag.find(" src=");
+            if (s != std::string::npos && s + 6 < tag.size() && (tag[s + 5] == '"' || tag[s + 5] == '\'')) {
+                size_t a = i + s + 6, b = html.find(html[a - 1], a);
+                std::string url = b < open ? resolve(base, html.substr(a, b - a)) : "";
+                if (!url.empty() && !blocked(url) && url.find_first_of("\"<>") == std::string::npos)
+                    box = "<a href=\"" + url + "\" style=\"display:block;border:2px solid #1478c8;padding:16px;margin:8px 0\">"
+                          "Ouvrir le cadre : " + url.substr(0, 70) + "</a>";
+            }
+            html.replace(i, end - i, box);
+            low.replace(i, end - i, box);
+        }
+        return html;
+    }
+
     static SDL_Texture *decode(const std::string &d) {
         if (d.size() > 12 && d.compare(0, 4, "RIFF") == 0 && d.compare(8, 4, "WEBP") == 0) {
             int w = 0, h = 0;
@@ -59,7 +83,7 @@ public:
         // cache les emplacements publicitaires les plus courants
         const char *hide = adblock ? "ins.adsbygoogle, .adsbygoogle, .ad-banner, .ad-container, .advertisement, "
             "[id^=\"google_ads\"], [id^=\"div-gpt-ad\"] { display: none !important; }" : "";
-        doc = litehtml::document::createFromString(page.html.c_str(), this, litehtml::master_css, hide);
+        doc = litehtml::document::createFromString(frames(page.html).c_str(), this, litehtml::master_css, hide);
         if (doc) doc->render(width());
         if (doc && page.url.compare(0, 4, "http") == 0) {
             js::run(doc, base, page.html);

@@ -13,7 +13,7 @@
 #include <string>
 #include <vector>
 
-#define APP_VERSION "b0.013" // a augmenter a chaque mise a jour
+#define APP_VERSION "b0.015" // a augmenter a chaque mise a jour
 static const char *HOME_URL = "https://example.com/";
 static const size_t MAX_PAGE = 2 * 1024 * 1024;
 static const size_t WIDTH = 76, ROWS = 18;
@@ -159,6 +159,13 @@ static bool blocked(const std::string &url) {
 
 static Page load(const std::string &target);
 
+static std::string cookieFile() {
+    if (!WHBMountSdCard()) return "";
+    std::string dir = std::string(WHBGetSdCardMountPath()) + "/wiiu/wiibrowseU";
+    mkdir(dir.c_str(), 0777);
+    return dir + "/cookies.txt";
+}
+
 static std::string addonDir() {
     if (!WHBMountSdCard()) return "";
     std::string d = std::string(WHBGetSdCardMountPath()) + "/wiiu/wiibrowseU-addons";
@@ -233,9 +240,13 @@ static Page load(const std::string &target) {
     if (!curl) { page.html = "<p>Erreur : initialisation de curl</p>"; return page; }
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
     curl_easy_setopt(curl, CURLOPT_CAINFO, "/vol/content/cacert.pem");
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "wiibrowseU/" APP_VERSION);
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "wwwiiu/" APP_VERSION);
     curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    // cookies : lus avant la requete, enregistres a la fin
+    const std::string jar = cookieFile();
+    curl_easy_setopt(curl, CURLOPT_COOKIEFILE, jar.c_str());
+    if (!jar.empty()) curl_easy_setopt(curl, CURLOPT_COOKIEJAR, jar.c_str());
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 20L);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, onData);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body);
@@ -277,8 +288,9 @@ static Page settings() {
     return Page{"parametres", std::string("<meta charset=utf-8><h1>Paramètres</h1>") +
         "<p><a href=https://wbu.local/set/adblock>Bloqueur de pub : " + (adblock ? "oui" : "non") + "</a></p>" +
         "<p><a href=https://wbu.local/set/engine>Recherche : " + (useGoogle ? "Google" : "DuckDuckGo") + "</a></p>" +
+        "<p><a href=https://wbu.local/set/cookies>Effacer les cookies</a></p>" +
         "<p><a href=https://wbu.local/set/clear>Effacer l'historique</a></p>" +
-        "<p><a href=" + HOME_URL + ">Page d'accueil</a></p><p>wiibrowseU " APP_VERSION "</p>"};
+        "<p><a href=" + HOME_URL + ">Page d'accueil</a></p><p>wwwiiu " APP_VERSION "</p>"};
 }
 
 // Navigation demandee par l'utilisateur : pages internes et actions comprises
@@ -288,6 +300,7 @@ static Page navigate(const std::string &target) {
     if (target == "workshop") return workshop("");
     if (target == "https://wbu.local/set/adblock") { adblock = !adblock; return settings(); }
     if (target == "https://wbu.local/set/engine") { useGoogle = !useGoogle; return settings(); }
+    if (target == "https://wbu.local/set/cookies") { remove(cookieFile().c_str()); return settings(); }
     if (target == "https://wbu.local/set/clear") { writeLines(histFile(), {}); return settings(); }
     if (target.compare(0, 18, "https://wbu.local/") == 0) return workshop(target.substr(18));
     return load(target);
@@ -424,7 +437,7 @@ int main() {
     SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER);
     TTF_Init();
     curl_global_init(CURL_GLOBAL_DEFAULT);
-    SDL_Window *win = SDL_CreateWindow("wiibrowseU", 0, 0, 1280, 720, 0);
+    SDL_Window *win = SDL_CreateWindow("wwwiiu", 0, 0, 1280, 720, 0);
     ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
     SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
 
@@ -585,8 +598,8 @@ int main() {
         starIcon(932, 41, fav);
         glossy(addressBar, false);
         text(page.url.substr(0, 35), addressBar.x + 16, addressBar.y + 15, INK);
-        text("wiibrowseU", 992, 9, WHITE);
-        text("wiibrowseU", 990, 7, BLUE);
+        text("wwwiiu", 992, 9, WHITE);
+        text("wwwiiu", 990, 7, BLUE);
         text(APP_VERSION, 992, 43, WHITE);
         text(APP_VERSION, 990, 41, BLUE);
         {

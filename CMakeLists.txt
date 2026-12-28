@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.13)
-project(wiibrowseU CXX C)
+project(wwwiiu CXX C)
 
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(SDL REQUIRED SDL2_ttf SDL2_image sdl2)
@@ -30,7 +30,7 @@ if(DEFINED litehtml_SOURCE_DIR AND EXISTS "${litehtml_SOURCE_DIR}")
         endif()
     endforeach()
     if(LITEHTML_PATCHED)
-        message(STATUS "wiibrowseU: supprime thread_local dans litehtml pour compatibilite RPX")
+        message(STATUS "wwwiiu: supprime thread_local dans litehtml pour compatibilite RPX")
     endif()
 endif()
 
@@ -42,13 +42,13 @@ add_library(qjs STATIC ${quickjs_SOURCE_DIR}/dtoa.c ${quickjs_SOURCE_DIR}/libreg
 target_compile_definitions(qjs PRIVATE _GNU_SOURCE __STDC_NO_ATOMICS__=1)
 target_include_directories(qjs PUBLIC ${quickjs_SOURCE_DIR})
 
-add_executable(wiibrowseU main.cpp)
-target_include_directories(wiibrowseU PRIVATE ${SDL_INCLUDE_DIRS} ${CURL_INCLUDE_DIRS})
-target_link_libraries(wiibrowseU qjs litehtml ${SDL_STATIC_LIBRARIES} ${CURL_STATIC_LIBRARIES} brotlidec brotlicommon)
+add_executable(wwwiiu main.cpp)
+target_include_directories(wwwiiu PRIVATE ${SDL_INCLUDE_DIRS} ${CURL_INCLUDE_DIRS})
+target_link_libraries(wwwiiu qjs litehtml ${SDL_STATIC_LIBRARIES} ${CURL_STATIC_LIBRARIES} brotlidec brotlicommon)
 
-wut_create_rpx(wiibrowseU)
-wut_create_wuhb(wiibrowseU
+wut_create_rpx(wwwiiu)
+wut_create_wuhb(wwwiiu
     CONTENT "${CMAKE_SOURCE_DIR}/content"
-    NAME "wiibrowseU"
-    SHORTNAME "wiibrowseU"
+    NAME "wwwiiu"
+    SHORTNAME "wwwiiu"
     AUTHOR "Homebrew")
