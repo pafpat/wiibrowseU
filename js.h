@@ -63,6 +63,14 @@ static JSValue download(JSContext *c, JSValueConst, int, JSValueConst *a) {
     return JS_NewStringLen(c, body.data(), body.size());
 }
 
+static JSValue getCookie(JSContext *c, JSValueConst, int, JSValueConst *) {
+    return JS_NewString(c, readCookies(base).c_str());
+}
+static JSValue setCookie(JSContext *c, JSValueConst, int, JSValueConst *a) {
+    writeCookie(base, str(c, a[0]));
+    return JS_UNDEFINED;
+}
+
 static const char *PRELUDE = R"JS(
 var window = globalThis, self = globalThis;
 const __queue = [], __cache = {};
@@ -102,7 +110,8 @@ class El {
 const __el = i => __cache[i] || (__cache[i] = new El(i));
 const __q = s => __find(s, 0).map(__el);
 var document = {
-  readyState: 'loading', cookie: '',
+  readyState: 'loading',
+  get cookie() { return __getcookie(); }, set cookie(v) { __setcookie(String(v)); },
   querySelectorAll: __q,
   querySelector: s => __q(s)[0] || null,
   getElementById: n => __q('[id="' + n + '"]')[0] || null,
@@ -175,6 +184,8 @@ static void run(const litehtml::document::ptr &d, const std::string &url, const 
     add("__html", html, 3);
     add("__attr", attr, 2);
     add("__fetch", download, 1);
+    add("__getcookie", getCookie, 0);
+    add("__setcookie", setCookie, 1);
     JS_FreeValue(c, global);
     eval(c, PRELUDE);
     eval(c, "var location = {href: '', reload() {}};");

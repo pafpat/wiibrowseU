@@ -73,6 +73,17 @@ class View : public litehtml::document_container {
     }
 
 public:
+    bool wantsText = false; // un champ de texte vient d'etre touche
+    std::string fieldValue;
+
+    void setText(const std::string &t) {
+        litehtml::text_control_data d;
+        d.text = t;
+        d.caret = d.selection_start = d.selection_end = t.size();
+        d.caret_visible = false;
+        if (doc) doc->update_focused(d, [](const litehtml::position &) {});
+        drawn = -1;
+    }
     void *fontData = nullptr;
     int fontSize = 0;
 
@@ -129,6 +140,18 @@ public:
             int px = (int) ((x - VX) / zoom), py = (int) ((y - 80) / zoom);
             doc->on_lbutton_down(px, py + scroll, px, py, redraw);
             doc->on_lbutton_up(px, py + scroll, px, py, redraw);
+            drawn = -1; // cases cochees, champ actif...
+            if (auto e = doc->get_focused_element()) {
+                std::string tag = e->get_tagName() ? e->get_tagName() : "";
+                const char *a = e->get_attr("type");
+                std::string type = a ? a : "text";
+                if (clicked.empty() && (tag == "textarea" || (tag == "input" && (type == "text" || type == "search" ||
+                        type == "email" || type == "password" || type == "url" || type == "tel" || type == "number")))) {
+                    const char *v = e->get_attr("value");
+                    fieldValue = v && type != "password" ? v : "";
+                    wantsText = true;
+                }
+            }
         }
         return clicked;
     }
@@ -213,6 +236,23 @@ public:
                        const litehtml::clipping *) override { fill(p, litehtml::web_color(150, 150, 150)); }
     void draw_radio(litehtml::uint_ptr, const litehtml::position &p, bool, bool,
                     const litehtml::clipping *) override { fill(p, litehtml::web_color(150, 150, 150)); }
+    // Envoi d'un formulaire (recherche, acceptation des cookies...)
+    void on_submit(const litehtml::form_data &f) override {
+        std::string url = f.action.empty() ? base : resolve(base, f.action), query;
+        if (url.empty()) return;
+        for (const auto &field : f.fields) {
+            char *n = curl_easy_escape(nullptr, field.name.c_str(), field.name.size());
+            char *v = curl_easy_escape(nullptr, field.value.c_str(), field.value.size());
+            if (n && v) query += (query.empty() ? "" : "&") + std::string(n) + "=" + v;
+            curl_free(n);
+            curl_free(v);
+        }
+        std::string method = f.method;
+        for (char &c : method) c = tolower((unsigned char) c);
+        if (method == "post") pendingPost = query;
+        else url = url.substr(0, url.find_first_of("?#")) + "?" + query;
+        clicked = url;
+    }
     void on_mouse_event(const litehtml::element::ptr &, litehtml::mouse_event) override {}
     void draw_borders(litehtml::uint_ptr, const litehtml::borders &b, const litehtml::position &p, bool,
                       const litehtml::clipping *) override {

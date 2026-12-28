@@ -3,6 +3,7 @@
 #include <SDL_ttf.h>
 #include <coreinit/memory.h>
 #include <whb/sdcard.h>
+#include "logo.h"
 #include <sys/stat.h>
 #include <ctime>
 #include <dirent.h>
@@ -13,7 +14,7 @@
 #include <string>
 #include <vector>
 
-#define APP_VERSION "b0.017" // a augmenter a chaque mise a jour
+#define APP_VERSION "b0.018" // a augmenter a chaque mise a jour
 static const char *HOME_URL = "https://example.com/";
 static const size_t MAX_PAGE = 2 * 1024 * 1024;
 static const size_t WIDTH = 76, ROWS = 18;
@@ -166,6 +167,59 @@ static bool blocked(const std::string &url) {
 }
 
 static Page load(const std::string &target);
+static std::string pendingPost; // formulaire a envoyer avec la prochaine page
+static std::string cookieFile();
+
+// document.cookie : lecture et ecriture dans le fichier de cookies de curl (format Netscape)
+static std::string hostOf(const std::string &url) {
+    size_t a = url.find("://");
+    if (a == std::string::npos) return "";
+    a += 3;
+    return url.substr(a, url.find_first_of("/?#:", a) - a);
+}
+static std::vector<std::string> cookieFields(const std::string &line) {
+    std::vector<std::string> f(1);
+    for (char c : line)
+        if (c == '\t') f.push_back("");
+        else if (c != '\r' && c != '\n') f.back() += c;
+    return f;
+}
+static bool domainMatch(std::string domain, const std::string &host) {
+    if (!domain.empty() && domain[0] == '.') domain.erase(0, 1);
+    return host == domain || (host.size() > domain.size() &&
+        host.compare(host.size() - domain.size() - 1, std::string::npos, "." + domain) == 0);
+}
+static std::string readCookies(const std::string &url) {
+    std::string out, host = hostOf(url);
+    FILE *f = fopen(cookieFile().c_str(), "r");
+    char buf[8192];
+    while (f && fgets(buf, sizeof buf, f)) {
+        if (buf[0] == '#') continue; // commentaires et cookies HttpOnly, caches aux scripts
+        std::vector<std::string> c = cookieFields(buf);
+        if (c.size() == 7 && domainMatch(c[0], host)) out += (out.empty() ? "" : "; ") + c[5] + "=" + c[6];
+    }
+    if (f) fclose(f);
+    return out;
+}
+static void writeCookie(const std::string &url, const std::string &text) {
+    std::string pair = text.substr(0, text.find(';')), host = hostOf(url), file = cookieFile();
+    size_t eq = pair.find('=');
+    if (eq == std::string::npos || host.empty() || file.empty() || pair.find_first_of("\t\r\n") != std::string::npos) return;
+    std::string name = pair.substr(0, eq), value = pair.substr(eq + 1), kept;
+    FILE *f = fopen(file.c_str(), "r");
+    char buf[8192];
+    while (f && fgets(buf, sizeof buf, f)) {
+        std::vector<std::string> c = cookieFields(buf);
+        if (!(c.size() == 7 && c[0] == host && c[5] == name)) kept += buf;
+    }
+    if (f) fclose(f);
+    if (text.find("max-age=0") == std::string::npos && text.find("Max-Age=0") == std::string::npos)
+        kept += host + "\tFALSE\t/\tFALSE\t2147483647\t" + name + "\t" + value + "\n";
+    if ((f = fopen(file.c_str(), "w"))) {
+        fwrite(kept.data(), 1, kept.size(), f);
+        fclose(f);
+    }
+}
 
 static std::string cookieFile() {
     if (!WHBMountSdCard()) return "";
@@ -246,7 +300,10 @@ static Page load(const std::string &target) {
     Page page;
     page.url = url;
     std::string body;
+    std::string post;
+    post.swap(pendingPost); // une seule fois, pas pour les images ou les scripts
     CURL *curl = curl_easy_init();
+    if (curl && !post.empty()) curl_easy_setopt(curl, CURLOPT_COPYPOSTFIELDS, post.c_str());
     if (!curl) { page.html = "<p>Erreur : initialisation de curl</p>"; return page; }
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
     curl_easy_setopt(curl, CURLOPT_CAINFO, "/vol/content/cacert.pem");
@@ -496,7 +553,7 @@ int main() {
     const std::vector<Button> menu = {{{16, 100, 268, 70}, "Favorites"}, {{16, 182, 268, 70}, "History"},
         {{16, 264, 268, 70}, "Add-ons"}, {{16, 346, 268, 70}, "Downloads"}, {{16, 428, 268, 70}, "Settings"}};
     setupFolders();
-    SDL_Texture *logo = IMG_LoadTexture(ren, "/vol/content/logo.png");
+    SDL_Texture *logo = IMG_LoadTexture_RW(ren, SDL_RWFromConstMem(LOGO_PNG, sizeof LOGO_PNG), 1);
     bool cleared = false; // barre d'adresse videe avec la poubelle
     static View view;
     view.fontData = data;
@@ -545,6 +602,14 @@ int main() {
         if (scrollY > view.maxScroll()) scrollY = view.maxScroll();
         if (scrollY < 0) scrollY = 0;
     };
+    bool field = false; // le clavier remplit un champ de la page
+    auto openField = [&]() {
+        view.wantsText = false;
+        typing = field = true;
+        address.clear();
+        SDL_WiiUSetSWKBDInitialText(view.fieldValue.c_str());
+        SDL_StartTextInput();
+    };
     auto tap = [&](int x, int y) {
         if (menuOpen && x < 300 && y >= 80) {
             const char *targets[] = {"favoris", "historique", "workshop", "downloads", "parametres"};
@@ -573,8 +638,10 @@ int main() {
         else if (inside(addressBar, x, y)) openKeyboard();
         else {
             next = view.click(x, y, scrollY);
+            if (view.wantsText) openField();
             // seule la page Workshop a le droit d'installer des addons
             if (next.compare(0, 18, "https://wbu.local/") == 0) {
+                pendingPost.clear();
                 if (page.url != "workshop" && page.url != "parametres") next.clear();
                 else remember = false;
             }
@@ -626,7 +693,10 @@ int main() {
         if (typing && (!address.empty() || !SDL_IsScreenKeyboardShown(win))) {
             typing = false;
             SDL_StopTextInput();
-            if (!address.empty()) next = toUrl(address);
+            if (field) {
+                if (!address.empty()) view.setText(address);
+            } else if (!address.empty()) next = toUrl(address);
+            field = false;
         }
 
         // Defilement fluide avec le stick gauche
