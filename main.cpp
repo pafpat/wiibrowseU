@@ -13,14 +13,21 @@
 #include <string>
 #include <vector>
 
-#define APP_VERSION "b0.016" // a augmenter a chaque mise a jour
+#define APP_VERSION "b0.017" // a augmenter a chaque mise a jour
 static const char *HOME_URL = "https://example.com/";
 static const size_t MAX_PAGE = 2 * 1024 * 1024;
 static const size_t WIDTH = 76, ROWS = 18;
 
 struct Page { std::string url, html; };
 
-static std::string utf8(unsigned cp);
+// Code Unicode -> texte UTF-8
+static std::string utf8(unsigned cp) {
+    std::string o;
+    if (cp < 0x80) o += (char) cp;
+    else if (cp < 0x800) { o += (char) (0xC0 | (cp >> 6)); o += (char) (0x80 | (cp & 63)); }
+    else { o += (char) (0xE0 | (cp >> 12)); o += (char) (0x80 | ((cp >> 6) & 63)); o += (char) (0x80 | (cp & 63)); }
+    return o;
+}
 static size_t onData(char *data, size_t size, size_t n, void *user) {
     std::string *out = static_cast<std::string *>(user);
     if (out->size() + size * n > MAX_PAGE) return 0;
