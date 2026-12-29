@@ -14,6 +14,22 @@ class View : public litehtml::document_container {
     std::string base, clicked;
     SDL_Texture *tex = nullptr;
     int drawn = -1;
+    bool darkPage = false;
+    // Limite le dessin aux zones visibles des blocs "overflow: hidden", le temps d'un dessin
+    struct Clip {
+        Clip(const litehtml::clipping *clip) {
+            if (!clip) return;
+            SDL_Rect area = {-30000, -30000, 60000, 60000};
+            litehtml::clipping::apply(clip, [&](const litehtml::clipping &c) {
+                SDL_Rect r = rect(c.pos()), both;
+                if (!c.clips_x()) { r.x = -30000; r.w = 60000; }
+                if (!c.clips_y()) { r.y = -30000; r.h = 60000; }
+                area = r.w > 0 && r.h > 0 && SDL_IntersectRect(&area, &r, &both) ? both : SDL_Rect{-10, -10, 1, 1};
+            });
+            SDL_RenderSetClipRect(ren, &area);
+        }
+        ~Clip() { SDL_RenderSetClipRect(ren, nullptr); }
+    };
     float zoom = 1;
     int width() const { return (int) (VW / zoom); }
     int height() const { return (int) (VH / zoom); }
@@ -82,12 +98,28 @@ public:
         d.caret = d.selection_start = d.selection_end = t.size();
         d.caret_visible = false;
         if (doc) doc->update_focused(d, [](const litehtml::position &) {});
+        if (doc) js::input(doc->get_focused_element(), t);
         drawn = -1;
     }
     void *fontData = nullptr;
     int fontSize = 0;
 
+    // Retire les <noscript> (on execute les scripts), sauf ceux qui contiennent des images
+    static std::string withoutNoscript(std::string html) {
+        std::string low = html;
+        for (char &c : low) c = tolower((unsigned char) c);
+        for (size_t i = low.find("<noscript"); i != std::string::npos; i = low.find("<noscript", i)) {
+            size_t end = low.find("</noscript>", i);
+            if (end == std::string::npos) break;
+            end += 11;
+            if (low.substr(i, end - i).find("<img") != std::string::npos) { i = end; continue; }
+            html.erase(i, end - i);
+            low.erase(i, end - i);
+        }
+        return html;
+    }
     void show(const Page &page) {
+        js::stop(); // l'ancien moteur doit s'arreter avant l'ancienne page
         base = page.url;
         doc = nullptr;
         for (auto &img : images) SDL_DestroyTexture(img.second);
@@ -95,13 +127,48 @@ public:
         // cache les emplacements publicitaires les plus courants
         const char *hide = adblock ? "ins.adsbygoogle, .adsbygoogle, .ad-banner, .ad-container, .advertisement, "
             "[id^=\"google_ads\"], [id^=\"div-gpt-ad\"] { display: none !important; }" : "";
-        doc = litehtml::document::createFromString(frames(page.html).c_str(), this, litehtml::master_css, hide);
+        if (page.url.compare(0, 4, "http") == 0) prefetch(page.url, page.html);
+        // theme force : sur les sites selon le reglage, sur les pages internes comme l'application
+        int theme = page.url.compare(0, 4, "http") == 0 ? pageTheme : darkUi ? 1 : 0;
+        darkPage = theme == 1;
+        std::string css = hide;
+        if (theme) {
+            const char *back = darkPage ? "#15181d" : "#ffffff", *ink = darkPage ? "#e4e6eb" : "#1e1e23",
+                       *link = darkPage ? "#7ab8ff" : "#0b57d0", *box = darkPage ? "#262b33" : "#f2f2f2";
+            css += std::string("*{background-color:transparent !important;color:") + ink + " !important}"
+                   "html,body{background-color:" + back + " !important}a,a *{color:" + link + " !important}"
+                   "input,textarea,select,button{background-color:" + box + " !important}";
+        }
+        doc = litehtml::document::createFromString(frames(withoutNoscript(page.html)).c_str(), this, litehtml::master_css, css);
         if (doc) doc->render(width());
         if (doc && page.url.compare(0, 4, "http") == 0) {
             js::run(doc, base, page.html);
-            doc->render(width()); // les scripts ont pu modifier la page
+            if (js::dirty) { // les scripts ont pu modifier la page
+                const std::string kept = base;
+                doc->restyle();
+                base = kept;
+            }
+            js::dirty = false;
+            doc->render(width());
         }
         drawn = -1;
+    }
+    // Fait avancer les scripts ; renvoie l'adresse demandee par un script, sinon rien
+    std::string update() {
+        js::tick();
+        static Uint32 last = 0;
+        if (js::dirty && doc && SDL_GetTicks() - last >= 200) {
+            js::dirty = false;
+            const std::string kept = base; // <base href> ne doit pas s'appliquer deux fois
+            doc->restyle();
+            base = kept;
+            doc->render(width());
+            drawn = -1;
+            last = SDL_GetTicks();
+        }
+        std::string url;
+        url.swap(js::navigation);
+        return url;
     }
     int maxScroll() const { int h = doc ? (int) (float) doc->height() : 0; return h > height() ? h - height() : 0; }
 
@@ -121,7 +188,8 @@ public:
         if (!tex) tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_RGBA8888, SDL_TEXTUREACCESS_TARGET, 1280, VH);
         if (scroll != drawn) { // on ne redessine que si la page a bouge
             SDL_SetRenderTarget(ren, tex);
-            SDL_SetRenderDrawColor(ren, 255, 255, 255, 255);
+            if (darkPage) SDL_SetRenderDrawColor(ren, 21, 24, 29, 255);
+            else SDL_SetRenderDrawColor(ren, 255, 255, 255, 255);
             SDL_RenderClear(ren);
             SDL_RenderSetScale(ren, zoom, zoom);
             litehtml::position clip(0, 0, width(), height());
@@ -140,6 +208,11 @@ public:
             int px = (int) ((x - VX) / zoom), py = (int) ((y - 80) / zoom);
             doc->on_lbutton_down(px, py + scroll, px, py, redraw);
             doc->on_lbutton_up(px, py + scroll, px, py, redraw);
+            auto over = std::const_pointer_cast<litehtml::element>(doc->get_over_element());
+            if (js::click(over)) { // la page a appele preventDefault()
+                clicked.clear();
+                pendingPost.clear();
+            }
             drawn = -1; // cases cochees, champ actif...
             if (auto e = doc->get_focused_element()) {
                 std::string tag = e->get_tagName() ? e->get_tagName() : "";
@@ -185,6 +258,7 @@ public:
     }
     void draw_text(litehtml::uint_ptr, const char *t, const litehtml::draw_text_opt &o) override {
         if (!o.font || !*t || !o.color.alpha) return;
+        Clip visible(o.clip);
         SDL_Surface *sf = TTF_RenderUTF8_Blended((TTF_Font *) o.font, t,
                                                  {o.color.red, o.color.green, o.color.blue, o.color.alpha});
         if (!sf) return;
@@ -195,11 +269,13 @@ public:
         SDL_FreeSurface(sf);
     }
     void draw_solid_fill(litehtml::uint_ptr, const litehtml::background_layer &l, const litehtml::web_color &c,
-                         const litehtml::clipping *) override {
+                         const litehtml::clipping *clip_) override {
+        Clip visible(clip_);
         if (c.alpha) fill(l.clip_box, c);
     }
     void draw_image(litehtml::uint_ptr, const litehtml::background_layer &l, litehtml::uint_ptr id,
-                    const litehtml::clipping *) override {
+                    const litehtml::clipping *clip_) override {
+        Clip visible(clip_);
         if (!id) return;
         SDL_Texture *t = (SDL_Texture *) id;
         SDL_Rect clip = rect(l.clip_box), d = rect(l.origin_box), src = {0, 0, 0, 0};
@@ -216,14 +292,17 @@ public:
                 src.h = h;
             }
         }
+        SDL_Rect outer, both;
+        SDL_RenderGetClipRect(ren, &outer);
+        if (outer.w > 0 && outer.h > 0) clip = SDL_IntersectRect(&clip, &outer, &both) ? both : SDL_Rect{-10, -10, 1, 1};
         SDL_RenderSetClipRect(ren, &clip);
         SDL_RenderCopy(ren, t, &src, &d);
-        SDL_RenderSetClipRect(ren, nullptr);
     }
     // degrades simplifies : on prend la premiere couleur
     void draw_linear_gradient(litehtml::uint_ptr, const litehtml::background_layer &l,
                               const litehtml::background_layer::linear_gradient &g,
-                              const litehtml::clipping *) override {
+                              const litehtml::clipping *clip_) override {
+        Clip visible(clip_);
         if (!g.color_points.empty()) fill(l.clip_box, g.color_points[0].color);
     }
     void draw_radial_gradient(litehtml::uint_ptr, const litehtml::background_layer &,
@@ -231,11 +310,17 @@ public:
     void draw_conic_gradient(litehtml::uint_ptr, const litehtml::background_layer &,
                              const litehtml::background_layer::conic_gradient &, const litehtml::clipping *) override {}
     void draw_combobox_marker(litehtml::uint_ptr, const litehtml::position &p, const litehtml::web_color &c,
-                              const litehtml::clipping *) override { fill(p, c); }
+                              const litehtml::clipping *clip_) override {
+        Clip visible(clip_);
+        fill(p, c); }
     void draw_checkbox(litehtml::uint_ptr, const litehtml::position &p, bool, bool,
-                       const litehtml::clipping *) override { fill(p, litehtml::web_color(150, 150, 150)); }
+                       const litehtml::clipping *clip_) override {
+        Clip visible(clip_);
+        fill(p, litehtml::web_color(150, 150, 150)); }
     void draw_radio(litehtml::uint_ptr, const litehtml::position &p, bool, bool,
-                    const litehtml::clipping *) override { fill(p, litehtml::web_color(150, 150, 150)); }
+                    const litehtml::clipping *clip_) override {
+        Clip visible(clip_);
+        fill(p, litehtml::web_color(150, 150, 150)); }
     // Envoi d'un formulaire (recherche, acceptation des cookies...)
     void on_submit(const litehtml::form_data &f) override {
         std::string url = f.action.empty() ? base : resolve(base, f.action), query;
@@ -255,7 +340,8 @@ public:
     }
     void on_mouse_event(const litehtml::element::ptr &, litehtml::mouse_event) override {}
     void draw_borders(litehtml::uint_ptr, const litehtml::borders &b, const litehtml::position &p, bool,
-                      const litehtml::clipping *) override {
+                      const litehtml::clipping *clip_) override {
+        Clip visible(clip_);
         if ((float) b.top.width > 0 && b.top.style > litehtml::border_style_hidden)
             fill({p.x, p.y, p.width, b.top.width}, b.top.color);
         if ((float) b.bottom.width > 0 && b.bottom.style > litehtml::border_style_hidden)
@@ -265,7 +351,9 @@ public:
         if ((float) b.right.width > 0 && b.right.style > litehtml::border_style_hidden)
             fill({p.x + p.width - b.right.width, p.y, b.right.width, p.height}, b.right.color);
     }
-    void draw_list_marker(litehtml::uint_ptr, const litehtml::list_marker &m, const litehtml::clipping *) override { fill(m.pos, m.color); }
+    void draw_list_marker(litehtml::uint_ptr, const litehtml::list_marker &m, const litehtml::clipping *clip_) override {
+        Clip visible(clip_);
+        fill(m.pos, m.color); }
     litehtml::pixel_t pt_to_px(float pt) const override { return pt * 4 / 3; }
     litehtml::pixel_t get_default_font_size() const override { return 22; }
     const char *get_default_font_name() const override { return "wiiu"; }
@@ -275,7 +363,7 @@ public:
         auto found = images.find(url);
         if (found == images.end()) {
             if (images.size() >= 30) return 0;
-            found = images.emplace(url, decode(load(url).html)).first;
+            found = images.emplace(url, decode(resource(url))).first;
         }
         return (litehtml::uint_ptr) found->second;
     }
@@ -286,7 +374,7 @@ public:
         sz.height = h;
     }
     void set_caption(const char *) override {}
-    void set_base_url(const char *u) override { if (u && *u) base = resolve(base, u); }
+    void set_base_url(const char *u) override { if (u && *u) base = std::string(u).compare(0, 4, "http") == 0 ? u : resolve(base, u); }
     void link(const litehtml::document::ptr &, const litehtml::element::ptr &) override {}
     void on_anchor_click(const char *u, const litehtml::element::ptr &) override {
         if (u && *u && *u != '#') clicked = std::string(u).compare(0, 4, "http") == 0 ? u : resolve(base, u);
@@ -299,11 +387,9 @@ public:
     void import_css(std::string &text, const std::string &url, std::string &baseurl) override {
         std::string full = resolve(baseurl.empty() ? base : baseurl, url);
         if (full.empty()) return;
-        text = load(full).html;
+        text = resource(full);
         baseurl = full;
     }
-    void set_clip(const litehtml::position &, const litehtml::border_radiuses &, bool, bool) {}
-    void del_clip() {}
     void get_viewport(litehtml::position &c) const override { c = litehtml::position(0, 0, width(), height()); }
     litehtml::element::ptr create_element(const char *, const litehtml::string_map &,
                                           const litehtml::document::ptr &) override { return nullptr; }

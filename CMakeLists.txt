@@ -34,6 +34,8 @@ if(DEFINED litehtml_SOURCE_DIR AND EXISTS "${litehtml_SOURCE_DIR}")
     endif()
 endif()
 
+include(${CMAKE_SOURCE_DIR}/restyle.cmake)
+
 # QuickJS : on ne compile que le moteur, pas ses outils
 FetchContent_Declare(quickjs URL https://github.com/quickjs-ng/quickjs/archive/refs/tags/v0.19.0.tar.gz SOURCE_SUBDIR aucun)
 FetchContent_MakeAvailable(quickjs)
