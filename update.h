@@ -3,6 +3,7 @@
 #include <coreinit/dynload.h>
 #include <coreinit/mcp.h>
 #include <mbedtls/sha256.h>
+#include "signature.h"
 #include <sysapp/launch.h>
 
 namespace update {
@@ -138,6 +139,35 @@ static std::string betaText() {
         default: return tr("Key saved (empty entry to remove it)", "Clé enregistrée (saisie vide pour l'enlever)");
     }
 }
+// Onglet Testeur : envoie un rapport au canal beta. Il faut la cle : le serveur refuse les autres.
+static std::string sendReport(const std::string &text) {
+    const std::string key = betaKey(), device = key.empty() ? "" : deviceId();
+    if (device.empty()) return tr("A beta key is needed (Update tab)", "Il faut une clé bêta (onglet Mise à jour)");
+    CURL *c = curl_easy_init();
+    if (!c) return tr("Sending failed", "Envoi impossible");
+    struct curl_slist *headers = curl_slist_append(nullptr, ("X-Beta-Key: " + key).c_str());
+    headers = curl_slist_append(headers, ("X-Beta-Device: " + device).c_str());
+    headers = curl_slist_append(headers, "Content-Type: text/plain; charset=utf-8");
+    std::string answer;
+    secure(c, std::string(BETA) + "report");
+    curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 0L);
+    curl_easy_setopt(c, CURLOPT_FAILONERROR, 0L);
+    curl_easy_setopt(c, CURLOPT_HTTPHEADER, headers);
+    curl_easy_setopt(c, CURLOPT_POSTFIELDSIZE, (long) text.size());
+    curl_easy_setopt(c, CURLOPT_POSTFIELDS, text.c_str());
+    curl_easy_setopt(c, CURLOPT_TIMEOUT, 20L);
+    curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, onData);
+    curl_easy_setopt(c, CURLOPT_WRITEDATA, &answer);
+    const CURLcode res = curl_easy_perform(c);
+    long status = 0;
+    curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &status);
+    curl_easy_cleanup(c);
+    curl_slist_free_all(headers);
+    if (res == CURLE_OK && status == 200 && answer.compare(0, 2, "ok") == 0) return tr("Sent, thank you", "Envoyé, merci");
+    if (res == CURLE_OK && status == 403) return tr("Key refused", "Clé refusée");
+    return tr("Sending failed (server not ready?)", "Envoi impossible (serveur pas prêt ?)");
+}
+
 // reglages propres au canal beta : en-tetes, et aucune redirection (ils ne partent que vers le site)
 static void channel(CURL *c) {
     if (!betaChannel) return;
@@ -299,6 +329,7 @@ static std::string install() {
         secure(c, base + "wwwiiu.wuhb");
         channel(c);
         fastNetwork(c);
+        curl_easy_setopt(c, CURLOPT_PROXY, ""); // les mises a jour vont toujours en direct : un proxy en panne ne doit pas les bloquer
         curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 15L);
         curl_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, 100L);
         curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, 20L);
@@ -322,6 +353,27 @@ static std::string install() {
         remove(part.c_str());
         logLine("update " + version + " failed");
         return failed;
+    }
+    // signature : exigee (depuis la 1.0) ; les versions test peuvent la couper dans l'onglet Testeur
+    if (ok && (!tester || requireSignature)) {
+        std::string signature;
+        CURL *s = curl_easy_init();
+        if (s) {
+            secure(s, base + "wwwiiu.sig");
+            channel(s);
+            curl_easy_setopt(s, CURLOPT_TIMEOUT, 20L);
+            curl_easy_setopt(s, CURLOPT_WRITEFUNCTION, onData);
+            curl_easy_setopt(s, CURLOPT_WRITEDATA, &signature);
+            if (curl_easy_perform(s) != CURLE_OK) signature.clear();
+            curl_easy_cleanup(s);
+        }
+        const bool genuine = signedUpdate(part, version, signature);
+        logLine("update " + version + (genuine ? " : signature ok" : signature.empty() ? " : signature missing" : " : signature wrong"));
+        if (!genuine) {
+            remove(part.c_str());
+            return signature.empty() ? tr("No signature: update refused", "Pas de signature : mise à jour refusée")
+                                     : tr("Wrong signature: update refused", "Signature fausse : mise à jour refusée");
+        }
     }
     struct stat st;
     bool present = stat(target.c_str(), &st) == 0, placed = false;

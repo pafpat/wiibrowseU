@@ -20,7 +20,13 @@ const env = {
   __create: t => { tree[next] = {tag: t, kids: [], a: {}}; return next++; },
   __move: (c, p) => { const o = tree[c].p; if (o) tree[o].kids = tree[o].kids.filter(x => x !== c); tree[c].p = p; if (p) tree[p].kids.push(c); },
   __parent: i => tree[i].p || 0, __children: i => tree[i].kids.slice(), __tag: i => tree[i].tag,
-  __go: u => { went = u; }, __fetch: () => '{"a":1}', __getcookie: () => '', __setcookie: () => {}
+  __go: u => { went = u; }, __fetch: () => '{"a":1}', __getcookie: () => '', __setcookie: () => {},
+  __inner: i => tree[i].text || '', __outer: i => '<' + tree[i].tag + '>',
+  __store: (a, kind, k, v) => { const m = stores[kind]; if (a === 0) return k in m ? m[k] : null; if (a === 1) { m[k] = v; return true; }
+    if (a === 2) delete m[k]; if (a === 3) for (const x in m) delete m[x]; if (a === 4) return Object.keys(m); }
+};
+const stores = [{}, {}];
+const unused = {
 };
 const test = `
 const results = [];
@@ -64,6 +70,10 @@ const x = new XMLHttpRequest(); x.onload = () => { got = x.responseText; }; x.op
 check('XMLHttpRequest', got === '{"a":1}' && x.status === 200);
 const h = document.documentElement; h.className = 'no-js'; __hasjs();
 check('no-js', h.className === 'js');
+localStorage.setItem('a', 1); localStorage.b = 'x';
+check('localStorage', localStorage.getItem('a') === '1' && localStorage.b === 'x' && localStorage.length === 2 && sessionStorage.length === 0 && Object.keys(localStorage).join() === 'a,b');
+delete localStorage.a; localStorage.clear();
+check('localStorage vide', localStorage.getItem('a') === null && localStorage.length === 0);
 location.href = '/suite';
 return results.join('\\n');`;
 let out;

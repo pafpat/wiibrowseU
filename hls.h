@@ -1,4 +1,4 @@
-// Streaming HLS (experimental) : lecture des listes .m3u8 et des segments MPEG-TS en H.264.
+// Streaming HLS : lecture des listes .m3u8 et des segments MPEG-TS en H.264 (les segments fMP4 sont lus par fmp4.h).
 // Aucune dependance a la console : teste sur PC par tests/hls-test.cpp.
 #include <algorithm>
 #include <cstdint>
@@ -11,15 +11,27 @@
 
 namespace hls {
 
-struct Variant { std::string url, codecs; int width = 0, height = 0; long bandwidth = 0; };
-struct Segment { std::string url; long sequence = 0; double duration = 0; };
+struct Variant { std::string url, codecs, audio; int width = 0, height = 0; long bandwidth = 0; }; // audio : groupe de son a part
+// from / length : partie d'un fichier (length 0 : tout le fichier)
+struct Segment { std::string url; long sequence = 0; double duration = 0; uint64_t from = 0, length = 0; };
+struct Sound { std::string group, url; bool preferred = false; }; // piste son donnee a part
 struct Playlist {
     bool valid = false, ended = false;
-    bool encrypted = false, fragmented = false; // non pris en charge : chiffrement, fMP4 ou morceaux d'un fichier
+    bool encrypted = false;                     // chiffrement : non pris en charge
+    bool fragmented = false;                    // segments fMP4, avec leur initialisation "map"
+    Segment map;
+    std::vector<Sound> sounds;
     double target = 6;
     std::vector<Variant> variants;              // liste principale : une entree par qualite
     std::vector<Segment> segments;              // liste d'une qualite
 };
+
+// "longueur a partir de debut" ; sans debut, le morceau suit le precedent
+static void byterange(const std::string &text, Segment &s, uint64_t follow) {
+    const size_t at = text.find('@');
+    s.length = strtoull(text.c_str(), nullptr, 10);
+    s.from = at == std::string::npos ? follow : strtoull(text.c_str() + at + 1, nullptr, 10);
+}
 
 // Valeur d'un attribut "NOM=valeur" ou NOM="valeur,avec,virgules"
 static std::string attribute(const std::string &line, const std::string &name) {
@@ -51,6 +63,8 @@ static Playlist parse(const std::string &text) {
     bool wantVariant = false, wantSegment = false;
     double duration = 0;
     long sequence = 0;
+    Segment part;      // portee du prochain morceau
+    uint64_t follow = 0;
     for (size_t at = 0; at < text.size();) {
         size_t end = text.find('\n', at);
         if (end == std::string::npos) end = text.size();
@@ -66,6 +80,7 @@ static Playlist parse(const std::string &text) {
             variant = Variant();
             variant.bandwidth = atol(attribute(line, "BANDWIDTH").c_str());
             variant.codecs = attribute(line, "CODECS");
+            variant.audio = attribute(line, "AUDIO");
             const std::string size = attribute(line, "RESOLUTION");
             const size_t x = size.find('x');
             if (x != std::string::npos) {
@@ -80,7 +95,15 @@ static Playlist parse(const std::string &text) {
         else if (is("#EXT-X-TARGETDURATION:")) p.target = std::max(1.0, atof(line.c_str() + 22));
         else if (is("#EXT-X-ENDLIST")) p.ended = true;
         else if (is("#EXT-X-KEY:")) { if (attribute(line, "METHOD") != "NONE") p.encrypted = true; }
-        else if (is("#EXT-X-MAP:") || is("#EXT-X-BYTERANGE:")) p.fragmented = true;
+        else if (is("#EXT-X-MAP:")) {
+            p.fragmented = true;
+            p.map.url = attribute(line, "URI");
+            byterange(attribute(line, "BYTERANGE"), p.map, 0);
+        } else if (is("#EXT-X-BYTERANGE:")) byterange(line.substr(17), part, follow);
+        else if (is("#EXT-X-MEDIA:")) {
+            if (attribute(line, "TYPE") == "AUDIO" && !attribute(line, "URI").empty() && p.sounds.size() < 40)
+                p.sounds.push_back({attribute(line, "GROUP-ID"), attribute(line, "URI"), attribute(line, "DEFAULT") == "YES"});
+        }
         else if (line[0] != '#') {
             if (wantVariant) {
                 variant.url = line;
@@ -90,24 +113,31 @@ static Playlist parse(const std::string &text) {
                 s.url = line;
                 s.sequence = sequence++;
                 s.duration = duration;
+                s.from = part.from;
+                s.length = part.length;
+                follow = part.length ? part.from + part.length : 0;
                 p.segments.push_back(s);
             }
             wantVariant = wantSegment = false;
+            part = Segment();
         }
     }
     return p;
 }
 
 // Qualite a lire : H.264, 720p au plus, la meilleure sous 1,5 Mbit/s (sinon la plus legere). -1 : aucune.
-static int choose(const std::vector<Variant> &v) {
+static int choose(const std::vector<Variant> &v, bool anySound = false) {
     int best = -1, smallest = -1;
     for (int i = 0; i < (int) v.size(); i++) {
         if (v[i].height > 720 || v[i].width > 1280) continue;
         if (!v[i].codecs.empty() && v[i].codecs.find("avc1") == std::string::npos) continue; // son seul, HEVC...
+        // le son Dolby (AC-3, EC-3) n'est pas lu : une autre variante d'abord
+        if (!anySound && (v[i].codecs.find("ac-3") != std::string::npos || v[i].codecs.find("ec-3") != std::string::npos)) continue;
         if (smallest < 0 || v[i].bandwidth < v[smallest].bandwidth) smallest = i;
         if (v[i].bandwidth <= 1500000 && (best < 0 || v[i].bandwidth > v[best].bandwidth)) best = i;
     }
-    return best >= 0 ? best : smallest;
+    if (best >= 0 || smallest >= 0) return best >= 0 ? best : smallest;
+    return anySound ? -1 : choose(v, true); // que du Dolby : image sans son
 }
 
 struct Unit { std::vector<uint8_t> data; double time = 0; }; // une image au format "Annex B"
@@ -119,6 +149,10 @@ class TsDemux {
     std::deque<std::pair<size_t, double>> marks; // position dans "es" d'un PES date, et son heure
     size_t scanned = 0;
     int pmtPid = -1, videoPid = -1;
+    int audioPid = -1;
+    std::vector<uint8_t> aac; // son pas encore decoupe en trames ADTS
+    size_t stampedAt = 0;     // position dans "aac" de la trame qui porte "stampedTime"
+    double stampedTime = -1, nextAudio = -1;
     int delimited = -1; // -1 : pas encore su ; 0 : pas d'AUD, une image par PES ; 1 : AUD
     double offset = 0, lastDts = 0, lastTime = -1;
     bool started = false;
@@ -177,7 +211,45 @@ class TsDemux {
             const int pid = ((p[i + 1] & 0x1f) << 8) | p[i + 2];
             if (p[i] == 0x1b) videoPid = pid;          // H.264
             else if (p[i] == 0x24) unsupported = true; // HEVC
+            else if (p[i] == 0x0f && audioPid < 0) audioPid = pid; // AAC (ADTS)
         }
+    }
+    // le son : un PES contient plusieurs trames ADTS, et une trame peut continuer dans le PES suivant
+    void sound(const uint8_t *d, size_t n, bool start) {
+        if (start) {
+            if (n < 9 || d[0] || d[1] || d[2] != 1 || (size_t) 9 + d[8] > n) return;
+            if (started && (d[7] & 0x80) && n >= 14) {
+                stampedTime = stamp(d + 9) + offset;
+                stampedAt = aac.size();
+            }
+            const size_t header = 9 + d[8];
+            d += header;
+            n -= header;
+        }
+        aac.insert(aac.end(), d, d + n);
+        static const int rates[] = {96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350};
+        size_t at = 0;
+        while (aac.size() - at >= 7) {
+            const uint8_t *h = aac.data() + at;
+            const size_t len = (size_t) (h[3] & 3) << 11 | (size_t) h[4] << 3 | h[5] >> 5;
+            const int rate = (h[2] >> 2) & 15;
+            if (h[0] != 0xff || (h[1] & 0xf6) != 0xf0 || len < 7 || rate > 12) { at++; continue; } // resynchronisation
+            if (aac.size() - at < len) break;
+            if (stampedTime >= 0 && at >= stampedAt) {
+                nextAudio = stampedTime;
+                stampedTime = -1;
+            }
+            if (nextAudio >= 0 && audio.size() < 3000) {
+                Unit u;
+                u.data.assign(h, h + len);
+                u.time = nextAudio;
+                audio.push_back(std::move(u));
+                nextAudio += 1024.0 / rates[rate];
+            }
+            at += len;
+        }
+        aac.erase(aac.begin(), aac.begin() + at);
+        stampedAt = stampedAt > at ? stampedAt - at : 0;
     }
     void packet(const uint8_t *p, std::deque<Unit> &out) {
         const int pid = ((p[1] & 0x1f) << 8) | p[2];
@@ -192,6 +264,7 @@ class TsDemux {
             table(d + 1 + d[0], n - 1 - d[0], pid != 0);
             return;
         }
+        if (pid == audioPid) { sound(d, n, start); return; }
         if (pid != videoPid) return;
         if (start) {
             if (n < 9 || d[0] || d[1] || d[2] != 1) return;
@@ -219,6 +292,7 @@ class TsDemux {
 
 public:
     bool unsupported = false;
+    std::deque<Unit> audio; // trames AAC, dans l'ordre
 
     void feed(const uint8_t *data, size_t len, std::deque<Unit> &out) {
         rest.insert(rest.end(), data, data + len);
@@ -236,6 +310,8 @@ public:
         emit(es.size(), out);
         marks.clear();
         rest.clear();
+        aac.clear();
+        stampedTime = -1;
     }
 };
 

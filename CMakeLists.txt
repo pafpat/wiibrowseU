@@ -9,6 +9,10 @@ set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
 set(LITEHTML_BUILD_TESTING OFF CACHE BOOL "" FORCE)
 set(LITEHTML_ENABLE_LINT OFF CACHE BOOL "" FORCE)
 
+# les messages d'erreur gardent le chemin des sources : sans le nom du compte du PC
+execute_process(COMMAND cygpath -m ${CMAKE_SOURCE_DIR} OUTPUT_VARIABLE NATIVE OUTPUT_STRIP_TRAILING_WHITESPACE)
+add_compile_options(-ffile-prefix-map=${CMAKE_SOURCE_DIR}=. -ffile-prefix-map=${NATIVE}=.)
+
 include(FetchContent)
 FetchContent_Declare(litehtml URL https://github.com/litehtml/litehtml/archive/13a32c7e366eb5cabf024e831be34b4047003777.tar.gz)
 FetchContent_MakeAvailable(litehtml)
@@ -44,9 +48,12 @@ add_library(qjs STATIC ${quickjs_SOURCE_DIR}/dtoa.c ${quickjs_SOURCE_DIR}/libreg
 target_compile_definitions(qjs PRIVATE _GNU_SOURCE __STDC_NO_ATOMICS__=1)
 target_include_directories(qjs PUBLIC ${quickjs_SOURCE_DIR})
 
-add_executable(wwwiiu main.cpp)
-target_include_directories(wwwiiu PRIVATE ${SDL_INCLUDE_DIRS} ${CURL_INCLUDE_DIRS})
-target_link_libraries(wwwiiu qjs litehtml ${SDL_STATIC_LIBRARIES} ${CURL_STATIC_LIBRARIES} brotlidec brotlicommon)
+# FFmpeg (LGPL 2.1), reduit aux decodeurs audio AAC, MP3, Opus et Vorbis : construit par ffmpeg/build-ffmpeg.sh
+set(FFMPEG ${CMAKE_SOURCE_DIR}/ffmpeg/out)
+add_executable(wwwiiu main.cpp qrcodegen/qrcodegen.cpp)
+target_include_directories(wwwiiu PRIVATE ${SDL_INCLUDE_DIRS} ${CURL_INCLUDE_DIRS} ${FFMPEG}/include)
+target_link_libraries(wwwiiu qjs litehtml ${SDL_STATIC_LIBRARIES} ${CURL_STATIC_LIBRARIES} brotlidec brotlicommon
+    ${FFMPEG}/lib/libavcodec.a ${FFMPEG}/lib/libswresample.a ${FFMPEG}/lib/libavutil.a m)
 
 wut_create_rpx(wwwiiu)
 wut_create_wuhb(wwwiiu

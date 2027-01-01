@@ -2,16 +2,51 @@
 // Le moteur reste en vie tant que la page est affichee : clics, minuteurs, creation d'elements.
 #include <quickjs.h>
 #include <algorithm>
+#include <map>
+#include "webstore.h"
+#include "canvas.h"
+#include "websocket.h"
+#include "workers.h"
+#include "sha.h"
+#include "mse.h"
+#include <malloc.h>
+#include <functional>
+#ifdef __WIIU__
+#include <coreinit/fiber.h>
+#endif
+#include <cstring>
+#include <set>
+#include <litehtml/el_text.h>
 
 namespace js {
 static litehtml::document::ptr doc;
 static std::string base;
+static std::string address; // vraie adresse de la page : c'est elle qui fixe l'origine, jamais <base href>
 static std::vector<litehtml::element::ptr> nodes; // id = position + 1
 static Uint32 deadline;
 static JSRuntime *rt = nullptr;
 static JSContext *ctx = nullptr;
+static void flush();
 static bool dirty = false;      // la page a ete modifiee : il faut la remettre en forme
+static bool verbose = false;    // banc d'essai : details des erreurs
+static size_t stackLimit = 48 * 1024; // pile des scripts (le fil principal n'a que 64 Ko)
+static bool bigStack = false; // page a l'essai (YouTube) : ses scripts ont leur propre pile
+static bool onBig = false;
+static Uint32 patience = 0; // duree minimale laissee a un script avant de le couper (cadres a l'essai)
+static std::string debugPrelude; // banc d'essai : code execute avant ceux de la page
 static std::string navigation;  // adresse demandee par un script
+// cadres avec scripts (frames.h) : option a l'essai
+static bool framesOn = false;
+static int currentFrame = 0; // 0 : la page elle-meme
+static std::string frameReferrer;
+static void dropFrames();
+static void tickFrames();
+// Les lecteurs des sites : ce qu'ils demandent a la video, et ce qu'ils peuvent en savoir
+struct VideoRequest { std::string op, url; bool gesture; };
+static std::vector<VideoRequest> videoRequests;
+struct VideoState { bool active = false, paused = true, full = false; float position = 0, duration = 0; };
+static VideoState videoState;
+static bool gesture = false; // le script repond a un toucher : il a le droit de lancer la video
 
 static std::string str(JSContext *c, JSValueConst v) {
     const char *s = JS_ToCString(c, v);
@@ -31,14 +66,45 @@ static int idOf(const litehtml::element::ptr &e) {
     nodes.push_back(e);
     return nodes.size();
 }
+// "a, b[x=',']:not(c, d)" -> les selecteurs separes par les virgules du premier niveau
+static std::vector<std::string> selectors(const std::string &list) {
+    std::vector<std::string> out(1);
+    int depth = 0;
+    char quote = 0;
+    for (char ch : list) {
+        if (quote) { if (ch == quote) quote = 0; }
+        else if (ch == '"' || ch == '\'') quote = ch;
+        else if (ch == '(' || ch == '[') depth++;
+        else if (ch == ')' || ch == ']') depth--;
+        else if (ch == ',' && depth <= 0) { out.push_back(""); continue; }
+        out.back() += ch;
+    }
+    return out;
+}
 // __find(selecteur, parent) -> liste d'identifiants
 static JSValue find(JSContext *c, JSValueConst, int, JSValueConst *a) {
     litehtml::element::ptr from = node(c, a[1]);
     if (!from) from = doc->root();
     JSValue arr = JS_NewArray(c);
     uint32_t n = 0;
-    if (from)
-        for (auto &e : from->select_all(str(c, a[0]))) JS_SetPropertyUint32(c, arr, n++, JS_NewInt32(c, idOf(e)));
+    if (!from) return arr;
+    // litehtml ne sait pas les listes "a, b" : chaque selecteur est cherche, puis le tout remis dans l'ordre de la page
+    const std::vector<std::string> parts = selectors(str(c, a[0]));
+    if (parts.size() == 1) {
+        for (auto &e : from->select_all(parts[0])) JS_SetPropertyUint32(c, arr, n++, JS_NewInt32(c, idOf(e)));
+        return arr;
+    }
+    std::set<litehtml::element *> wanted;
+    for (const std::string &part : parts)
+        for (auto &e : from->select_all(part)) wanted.insert(e.get());
+    std::vector<litehtml::element::ptr> todo{from};
+    while (!todo.empty() && n < wanted.size()) {
+        const litehtml::element::ptr e = todo.back();
+        todo.pop_back();
+        if (wanted.count(e.get())) JS_SetPropertyUint32(c, arr, n++, JS_NewInt32(c, idOf(e)));
+        std::vector<litehtml::element::ptr> kids(e->children().begin(), e->children().end());
+        todo.insert(todo.end(), kids.rbegin(), kids.rend());
+    }
     return arr;
 }
 static JSValue text(JSContext *c, JSValueConst, int, JSValueConst *a) {
@@ -114,20 +180,161 @@ static JSValue go(JSContext *c, JSValueConst, int, JSValueConst *a) {
     return JS_UNDEFINED;
 }
 static JSValue download(JSContext *c, JSValueConst, int, JSValueConst *a) {
-    std::string url = safeUrl(str(c, a[0]));
-    if (url.empty()) return JS_NULL;
-    std::string body = load(url).html;
-    if (body.compare(0, 13, "<p class=err>") == 0) return JS_NULL;
+    std::string url = safeUrl(str(c, a[0])), body;
+    if (url.empty() || !scriptFetch(address, url, body)) return JS_NULL;
     return JS_NewStringLen(c, body.data(), body.size());
 }
 static JSValue getCookie(JSContext *c, JSValueConst, int, JSValueConst *) {
-    return JS_NewString(c, readCookies(base).c_str());
+    return JS_NewString(c, readCookies(address).c_str());
 }
 static JSValue setCookie(JSContext *c, JSValueConst, int, JSValueConst *a) {
-    writeCookie(base, str(c, a[0]));
+    writeCookie(address, str(c, a[0]));
     return JS_UNDEFINED;
 }
 
+// Remet une partie de la page en HTML : innerHTML et outerHTML
+static void escaped(const std::string &s, std::string &out, bool attribute) {
+    for (char c : s)
+        if (c == '&') out += "&amp;";
+        else if (c == '<') out += "&lt;";
+        else if (c == '>') out += "&gt;";
+        else if (c == '"' && attribute) out += "&quot;";
+        else out += c;
+}
+static void write(const litehtml::element::ptr &e, std::string &out, int depth, bool raw) {
+    if (!e || depth > 200 || out.size() > 1024 * 1024) return;
+    const char *name = e->get_tagName();
+    const std::string tag = name ? name : "";
+    const auto *attributes = e->html_attributes();
+    if (!attributes || tag.empty()) { // texte ou espace
+        std::string content;
+        if (e->children().empty()) e->get_text(content);
+        if (raw) out += content; else escaped(content, out, false);
+        return;
+    }
+    if (tag[0] == ':') return; // ::before et ::after ne font pas partie de la page
+    out += "<" + tag;
+    for (const auto &a : *attributes) {
+        out += " " + a.first + "=\"";
+        escaped(a.second, out, true);
+        out += "\"";
+    }
+    out += ">";
+    static const char *empty[] = {"br", "img", "input", "meta", "link", "hr", "area", "base", "col", "embed", "source", "track", "wbr"};
+    for (const char *v : empty)
+        if (tag == v) return;
+    for (const auto &child : e->children()) write(child, out, depth + 1, tag == "script" || tag == "style");
+    out += "</" + tag + ">";
+}
+static JSValue inner(JSContext *c, JSValueConst, int, JSValueConst *a) {
+    std::string out;
+    if (auto e = node(c, a[0])) {
+        const char *name = e->get_tagName();
+        const std::string tag = name ? name : "";
+        for (const auto &child : e->children()) write(child, out, 0, tag == "script" || tag == "style");
+    }
+    return JS_NewStringLen(c, out.data(), out.size());
+}
+static JSValue outer(JSContext *c, JSValueConst, int, JSValueConst *a) {
+    std::string out;
+    write(node(c, a[0]), out, 0, false);
+    return JS_NewStringLen(c, out.data(), out.size());
+}
+
+// localStorage (garde sur la carte SD, un fichier par site) et sessionStorage (le temps que l'application tourne)
+static std::map<std::string, webstore::Store> local, session, hidden; // hidden : navigation privee, jamais ecrit
+static webstore::Store &storeOf(JSContext *c, JSValueConst kind, std::string *file = nullptr) {
+    int32_t persistent = 0;
+    JS_ToInt32(c, &persistent, kind);
+    const std::string origin = web::origin(address);
+    const std::string key = origin == "null" ? "page:" + address : origin;
+    const std::string path = persistent && origin != "null" && !storageDir().empty() ? storageDir() + "/" + webstore::fileName(origin) : "";
+    if (privateMode) return hidden[(persistent ? "l:" : "s:") + key];
+    webstore::Store &s = (persistent ? local : session)[key];
+    if (!path.empty() && !s.loaded) s.load(path);
+    if (file) *file = path;
+    return s;
+}
+static void flush() {
+    for (auto &entry : local)
+        if (entry.second.dirty) entry.second.save(storageDir() + "/" + webstore::fileName(entry.first));
+}
+static void forgetPrivate() { hidden.clear(); }
+// Effacer les cookies efface aussi ces donnees
+static void forget() {
+    local.clear();
+    session.clear();
+    const std::string dir = storageDir();
+    if (DIR *folder = opendir(dir.c_str())) {
+        while (dirent *e = readdir(folder))
+            if (e->d_name[0] != '.') remove((dir + "/" + e->d_name).c_str());
+        closedir(folder);
+    }
+}
+// __store(action, genre, cle, valeur) : 0 lire, 1 ecrire, 2 retirer, 3 vider, 4 liste des cles
+static JSValue storage(JSContext *c, JSValueConst, int, JSValueConst *a) {
+    int32_t action = 0;
+    JS_ToInt32(c, &action, a[0]);
+    webstore::Store &s = storeOf(c, a[1]);
+    const std::string key = str(c, a[2]);
+    if (action == 0) {
+        const std::string *v = s.get(key);
+        return v ? JS_NewStringLen(c, v->data(), v->size()) : JS_NULL;
+    }
+    if (action == 1) return JS_NewBool(c, s.set(key, str(c, a[3])));
+    if (action == 2) s.remove(key);
+    if (action == 3) s.clear();
+    if (action == 4) {
+        JSValue arr = JS_NewArray(c);
+        uint32_t n = 0;
+        for (const auto &e : s.values) JS_SetPropertyUint32(c, arr, n++, JS_NewStringLen(c, e.first.data(), e.first.size()));
+        return arr;
+    }
+    return JS_UNDEFINED;
+}
+
+#include "jsweb.js.h"
+// __video(operation, adresse) et __videostate()
+static JSValue videoCall(JSContext *c, JSValueConst, int, JSValueConst *a) {
+    if (videoRequests.size() < 20) videoRequests.push_back({str(c, a[0]), str(c, a[1]), gesture});
+    return JS_UNDEFINED;
+}
+static JSValue videoRead(JSContext *c, JSValueConst, int, JSValueConst *) {
+    const double values[] = {videoState.active ? 1.0 : 0, videoState.paused ? 1.0 : 0, videoState.full ? 1.0 : 0, videoState.position, videoState.duration};
+    JSValue arr = JS_NewArray(c);
+    for (uint32_t i = 0; i < 5; i++) JS_SetPropertyUint32(c, arr, i, JS_NewFloat64(c, values[i]));
+    return arr;
+}
+// __runScript(adresse ou null, code) : execute un script ajoute par la page ; false si introuvable
+static JSValue runScript(JSContext *c, JSValueConst, int, JSValueConst *a) {
+    std::string name = base, code;
+    if (JS_IsString(a[0])) {
+        name = str(c, a[0]);
+        if (blocked(name) || name.find("wbu.local") != std::string::npos) return JS_FALSE;
+        const Uint32 from = SDL_GetTicks();
+        code = resource(name);
+        deadline += SDL_GetTicks() - from; // le telechargement n'est pas du temps d'execution
+        if (code.empty() || code.compare(0, 13, "<p class=err>") == 0) return JS_FALSE;
+    } else code = str(c, a[1]);
+    deadline = std::max(deadline, SDL_GetTicks() + std::max<Uint32>(2000, patience));
+    JSValue v = JS_Eval(c, code.c_str(), code.size(), name.c_str(), JS_EVAL_TYPE_GLOBAL);
+    if (JS_IsException(v)) {
+        JSValue error = JS_GetException(c);
+        logLine("js " + str(c, error).substr(0, 200));
+        if (verbose) {
+            JSValue stack = JS_GetPropertyStr(c, error, "stack");
+            logLine("   " + str(c, stack).substr(0, 600));
+            JS_FreeValue(c, stack);
+        }
+        JS_FreeValue(c, error);
+    }
+    JS_FreeValue(c, v);
+    return JS_TRUE;
+}
+static JSValue consoleLine(JSContext *c, JSValueConst, int, JSValueConst *a) { // banc d'essai : console.log de la page
+    logLine("console " + str(c, a[0]));
+    return JS_UNDEFINED;
+}
 static const char *PRELUDE = R"JS(
 var window = globalThis, self = globalThis, top = globalThis, parent = globalThis;
 const __cache = {};
@@ -135,7 +342,7 @@ let __queue = [], __timer = 0;
 const __schedule = (f, d, every, args) => {
   if (typeof f !== 'function' || __queue.length > 200) return 0;
   d = Math.max(+d || 0, 0);
-  __queue.push({id: ++__timer, f, at: Date.now() + d, every: every ? Math.max(d, 100) : 0, args: args || []});
+  __queue.push({id: ++__timer, f, at: Date.now() + d, every: every ? Math.max(d, 30) : 0, args: args || []});
   return __timer;
 };
 const __clear = id => { __queue = __queue.filter(t => t.id !== id); };
@@ -183,8 +390,9 @@ class El {
   set textContent(v) { __html(this.i, __esc(v), true); }
   get innerText() { return __text(this.i); }
   set innerText(v) { this.textContent = v; }
-  get innerHTML() { return __esc(__text(this.i)); }
+  get innerHTML() { return __inner(this.i); }
   set innerHTML(v) { __html(this.i, String(v), true); }
+  get outerHTML() { return __outer(this.i); }
   insertAdjacentHTML(where, v) { __html(this.i, String(v), false); }
   getAttribute(n) { return __attr(this.i, n); }
   setAttribute(n, v) { __attr(this.i, n, String(v)); }
@@ -284,12 +492,14 @@ function __fire(o, type, ev) {
   }
   return ev.defaultPrevented;
 }
+var __px = 0, __py = 0; // endroit du dernier clic
 // Evenement parti d'un element, qui remonte jusqu'a window
 function __dispatch(i, type) {
   const target = __el(i);
   if (!target) return false;
   let stopped = false;
-  const ev = {type, target, srcElement: target, bubbles: true, defaultPrevented: false, button: 0,
+  const ev = {type, target, srcElement: target, bubbles: true, defaultPrevented: false, button: 0, isTrusted: true,
+    clientX: __px, clientY: __py, pageX: __px, pageY: __py, x: __px, y: __py, offsetX: __px - __rect(i)[0], offsetY: __py - __rect(i)[1],
     preventDefault() { this.defaultPrevented = true; },
     stopPropagation() { stopped = true; }, stopImmediatePropagation() { stopped = true; }};
   for (let e = target; e && !stopped; e = e.parentElement) __fire(e, type, ev);
@@ -310,14 +520,31 @@ function __tick() {
 var setTimeout = (f, d, ...a) => __schedule(f, d, false, a);
 var setInterval = (f, d, ...a) => __schedule(f, d, true, a);
 var clearTimeout = __clear, clearInterval = __clear;
-var requestAnimationFrame = f => __schedule(() => f(Date.now()), 100);
+var requestAnimationFrame = f => __schedule(() => f(performance.now()), 30);
 var cancelAnimationFrame = __clear;
 var queueMicrotask = f => Promise.resolve().then(f);
 var console = {log() {}, info() {}, warn() {}, error() {}, debug() {}};
 var navigator = {userAgent: 'wwwiiu', language: 'fr', languages: ['fr'], cookieEnabled: true};
-var __storage = () => ({m: {}, getItem(k) { return k in this.m ? this.m[k] : null; },
-  setItem(k, v) { this.m[k] = String(v); }, removeItem(k) { delete this.m[k]; }, clear() { this.m = {}; }});
-var localStorage = __storage(), sessionStorage = __storage();
+// localStorage (1) et sessionStorage (0) : s'utilisent aussi comme des objets (localStorage.theme = 'x')
+const __storage = kind => {
+  const api = {
+    getItem: k => __store(0, kind, String(k)),
+    setItem: (k, v) => { if (!__store(1, kind, String(k), String(v))) throw new Error('QuotaExceededError'); },
+    removeItem: k => { __store(2, kind, String(k)); },
+    clear: () => { __store(3, kind, ''); },
+    key: n => __store(4, kind, '')[n] ?? null,
+    get length() { return __store(4, kind, '').length; }
+  };
+  return new Proxy(api, {
+    get: (o, p) => p in o || typeof p !== 'string' ? o[p] : o.getItem(p) ?? undefined,
+    set: (o, p, v) => { o.setItem(p, v); return true; },
+    deleteProperty: (o, p) => { o.removeItem(p); return true; },
+    has: (o, p) => p in o || o.getItem(p) !== null,
+    ownKeys: () => __store(4, kind, ''),
+    getOwnPropertyDescriptor: (o, p) => o.getItem(p) === null ? undefined : {value: o.getItem(p), enumerable: true, configurable: true, writable: true}
+  });
+};
+var localStorage = __storage(1), sessionStorage = __storage(0);
 var matchMedia = () => ({matches: false, addEventListener() {}, addListener() {}});
 var IntersectionObserver = class { observe() {} unobserve() {} disconnect() {} };
 var MutationObserver = IntersectionObserver, ResizeObserver = IntersectionObserver;
@@ -396,21 +623,57 @@ function __ready() {
   __tick();
 }
 )JS";
+#include "jsweb.h"
+#include "jslive.js.h"
+#include "jslive.h"
+
+
+// Le programme principal n'a que 64 Ko de pile : le lecteur de YouTube en demande plusieurs fois plus
+static bool needsStack() { return bigStack && !onBig; }
+static void onStack(const std::function<void()> &work) {
+#ifdef __WIIU__
+    static const size_t SIZE = 1024 * 1024;
+    static char *block = (char *) memalign(64, SIZE);
+    if (block) {
+        onBig = true;
+        OSSwitchFiberEx((uint32_t) &work, 0, 0, 0, [](uint32_t w, uint32_t, uint32_t, uint32_t) {
+            if (rt) JS_UpdateStackTop(rt);
+            (*(const std::function<void()> *) w)();
+        }, block + SIZE - 64);
+        onBig = false;
+        return;
+    }
+#endif
+    work();
+}
+// a appeler avant d'afficher une page : reglages du moteur pour elle
+static void prepare(const std::string &url) {
+    const bool trial = mse::trial && url.compare(0, 30, "https://www.youtube.com/embed/") == 0;
+    bigStack = trial;
+    stackLimit = trial ? 512 * 1024 : 48 * 1024; // sous les 64 Ko du fil principal : erreur de script plutot que plantage
+    patience = trial ? 30000 : 0;
+    frameReferrer = trial ? mse::APP_PAGE : "";
+}
 
 static void pending() {
     JSContext *other;
-    for (int n = 0; n < 200 && JS_ExecutePendingJob(rt, &other) > 0; n++) {}
+    for (int n = 0; n < 20000 && SDL_GetTicks() <= deadline && JS_ExecutePendingJob(rt, &other) > 0; n++) {}
 }
 
 // Execute du code ; renvoie true si le resultat vaut vrai
 static bool eval(const std::string &code, Uint32 budget = 0) {
     if (!ctx) return false;
-    if (budget) deadline = SDL_GetTicks() + budget;
+    if (budget) deadline = SDL_GetTicks() + std::max(budget, patience);
     JSValue v = JS_Eval(ctx, code.c_str(), code.size(), "page", JS_EVAL_TYPE_GLOBAL);
     bool result = false;
     if (JS_IsException(v)) {
         JSValue error = JS_GetException(ctx);
         logLine("js " + str(ctx, error).substr(0, 200));
+        if (verbose) { // banc d'essai sur PC : ou l'erreur s'est produite
+            JSValue stack = JS_GetPropertyStr(ctx, error, "stack");
+            logLine("   " + str(ctx, stack).substr(0, 600));
+            JS_FreeValue(ctx, stack);
+        }
         JS_FreeValue(ctx, error);
     } else result = JS_ToBool(ctx, v) > 0;
     JS_FreeValue(ctx, v);
@@ -418,6 +681,12 @@ static bool eval(const std::string &code, Uint32 budget = 0) {
 }
 
 static void stop() {
+    if (!currentFrame) {
+        dropFrames();
+        mse::reset();
+    }
+    stopLive();
+    flush();
     if (ctx) JS_FreeContext(ctx);
     if (rt) JS_FreeRuntime(rt);
     ctx = nullptr;
@@ -426,10 +695,14 @@ static void stop() {
     doc = nullptr;
     navigation.clear();
     dirty = false;
+    videoRequests.clear();
 }
 
 // Execute les scripts de la page, avec des limites de temps et de memoire
-static void run(const litehtml::document::ptr &d, const std::string &url, const std::string &page) {
+static JSValue toFrame(JSContext *c, JSValueConst, int, JSValueConst *a);
+static JSValue toParent(JSContext *c, JSValueConst, int, JSValueConst *a);
+static void run(const litehtml::document::ptr &d, const std::string &url, const std::string &real, const std::string &page) {
+    if (needsStack()) return onStack([&] { run(d, url, real, page); });
     stop();
     std::string low = page;
     for (char &ch : low) ch = tolower((unsigned char) ch);
@@ -440,14 +713,15 @@ static void run(const litehtml::document::ptr &d, const std::string &url, const 
             if (validAddon(e->d_name)) addons.push_back(dir + "/" + e->d_name);
         closedir(folder);
     }
-    if (low.find("<script") == std::string::npos && low.find(" onclick=") == std::string::npos && addons.empty()) return;
+    if (low.find("<script") == std::string::npos && low.find(" onclick=") == std::string::npos && low.find(" onchange=") == std::string::npos && addons.empty() && !(framesOn && low.find("<iframe") != std::string::npos)) return;
     doc = d;
     base = url;
+    address = real;
     rt = JS_NewRuntime();
     if (!rt) return;
     JS_SetMemoryLimit(rt, 48 * 1024 * 1024);
-    JS_SetMaxStackSize(rt, 128 * 1024);
-    deadline = SDL_GetTicks() + 5000;
+    JS_SetMaxStackSize(rt, stackLimit);
+    deadline = SDL_GetTicks() + std::max<Uint32>(5000, patience);
     JS_SetInterruptHandler(rt, [](JSContext *, void *) -> int { return SDL_GetTicks() > deadline; }, nullptr);
     ctx = JS_NewContext(rt);
     if (!ctx) { stop(); return; }
@@ -468,31 +742,121 @@ static void run(const litehtml::document::ptr &d, const std::string &url, const 
     add("__fetch", download, 1);
     add("__getcookie", getCookie, 0);
     add("__setcookie", setCookie, 1);
-    JS_SetPropertyStr(ctx, global, "__url", JS_NewString(ctx, base.c_str()));
+    add("__inner", inner, 1);
+    add("__outer", outer, 1);
+    add("__store", storage, 4);
+    add("__nodes", nodesOf, 1);
+    add("__newtext", newText, 1);
+    add("__insert", insert, 3);
+    add("__names", namesOf, 1);
+    add("__remattr", removeAttr, 2);
+    add("__rect", rectOf, 1);
+    add("__request", request, 5);
+    add("__dialog", dialog, 2);
+    add("__cvnew", canvasNew, 1);
+    add("__cv", canvasCall, 8);
+    add("__image", image, 1);
+    add("__wsopen", socketOpen, 2);
+    add("__wssend", socketSend, 3);
+    add("__wsclose", socketClose, 3);
+    add("__wkstart", workerStart, 3);
+    add("__wkpost", workerPost, 2);
+    add("__wkstop", workerStop, 1);
+    add("__video", videoCall, 2);
+    add("__videostate", videoRead, 0);
+    add("__runScript", runScript, 2);
+    add("__toFrame", toFrame, 3);
+    add("__toParent", toParent, 2);
+    add("__digest", digestOf, 2);
+    add("__mse", mediaSource, 3);
+    if (verbose) add("__hlog", consoleLine, 1);
+    dialogs = 0;
+    modules = 0;
+    JS_SetModuleLoaderFunc(rt, moduleName, loadModule, nullptr);
+    if (verbose) JS_SetHostPromiseRejectionTracker(rt, [](JSContext *c, JSValueConst, JSValueConst reason, bool handled, void *) {
+        if (handled) return;
+        JSValue stack = JS_GetPropertyStr(c, reason, "stack");
+        logLine("promise rejetee : " + str(c, reason).substr(0, 200) + " " + str(c, stack).substr(0, 400));
+        JS_FreeValue(c, stack);
+    }, nullptr);
+    JS_SetPropertyStr(ctx, global, "__url", JS_NewString(ctx, address.c_str()));
     JS_FreeValue(ctx, global);
     eval(PRELUDE);
+    eval(PRELUDE_WEB);
+    eval(PRELUDE_LIVE);
+    if (!debugPrelude.empty()) eval(debugPrelude);
+    if (framesOn || !frameReferrer.empty()) {
+        JSValue g = JS_GetGlobalObject(ctx);
+        JS_SetPropertyStr(ctx, g, "__referrer", JS_NewString(ctx, frameReferrer.c_str()));
+        JS_FreeValue(ctx, g);
+        eval(framesOn ? (currentFrame ? "__enframe();" : "__framed();") : "document.referrer = __referrer;");
+    }
     eval("__location(__url); __hasjs();");
 
-    for (size_t i = low.find("<script"); i != std::string::npos; i = low.find("<script", i)) {
+    struct Script { std::string url, code; bool module; int index; };
+    std::vector<Script> later; // defer et modules : apres les scripts ordinaires
+    auto start = [&](const Script &s) {
+        const Uint32 from = SDL_GetTicks();
+        const std::string code = s.url.empty() ? s.code : resource(s.url);
+        deadline += SDL_GetTicks() - from; // le telechargement n'est pas du temps d'execution
+        deadline = std::max(deadline, SDL_GetTicks() + std::max<Uint32>(1500, patience));
+        eval("__current(" + std::to_string(s.module ? -1 : s.index) + ");");
+        if (!s.module) eval(code);
+        else {
+            const std::string name = s.url.empty() ? base + "#module" + std::to_string(s.index) : s.url;
+            JSValue done = JS_Eval(ctx, code.c_str(), code.size(), name.c_str(), JS_EVAL_TYPE_MODULE);
+            pending();
+            JSValue error = JS_IsException(done) ? JS_GetException(ctx)
+                : JS_PromiseState(ctx, done) == JS_PROMISE_REJECTED ? JS_PromiseResult(ctx, done) : JS_UNDEFINED;
+            if (!JS_IsUndefined(error)) logLine("js module " + str(ctx, error).substr(0, 200));
+            JS_FreeValue(ctx, error);
+            JS_FreeValue(ctx, done);
+        }
+        pending();
+        // un navigateur laisse passer les taches differees (setTimeout 0) pendant qu'il recoit le script suivant
+        if (!s.url.empty()) {
+            deadline = std::max(deadline, SDL_GetTicks() + std::max<Uint32>(1500, patience));
+            eval("__tick();");
+            pending();
+        }
+    };
+    // valeur d'un attribut de la balise ("" si absent) ; present() pour les attributs sans valeur
+    auto value = [](const std::string &tag, const std::string &lowTag, const std::string &name) {
+        for (size_t s = lowTag.find(name + "="); s != std::string::npos; s = lowTag.find(name + "=", s + 1)) {
+            if (s == 0 || !isspace((unsigned char) lowTag[s - 1])) continue;
+            size_t a = s + name.size() + 1;
+            const char q = a < tag.size() ? tag[a] : 0;
+            const bool quoted = q == '"' || q == '\'';
+            if (quoted) a++;
+            const size_t b = tag.find_first_of(quoted ? std::string(1, q) : std::string(" \t\r\n"), a);
+            return tag.substr(a, b == std::string::npos ? b : b - a);
+        }
+        return std::string();
+    };
+    int index = 0;
+    for (size_t i = low.find("<script"); i != std::string::npos; i = low.find("<script", i), index++) {
         size_t open = low.find('>', i);
         if (open == std::string::npos) break;
         size_t close = low.find("</script", open);
         if (close == std::string::npos) break;
-        std::string tag = page.substr(i, open - i);
+        const std::string tag = page.substr(i, open - i), lowTag = low.substr(i, open - i);
         i = close;
-        if (tag.find("json") != std::string::npos || tag.find("template") != std::string::npos) continue; // donnees, pas du code
-        size_t s = tag.find("src=");
-        if (s != std::string::npos && s + 5 < tag.size()) {
-            char q = tag[s + 4];
-            bool quoted = q == '"' || q == '\'';
-            size_t a = s + (quoted ? 5 : 4), b = tag.find(quoted ? q : ' ', a);
-            std::string full = safeUrl(tag.substr(a, b == std::string::npos ? b : b - a));
-            if (!full.empty()) eval(resource(full));
-        } else {
-            eval(page.substr(open + 1, close - open - 1));
-        }
-        pending();
+        const std::string type = value(tag, lowTag, "type");
+        const bool module = type == "module";
+        // donnees, pas du code ; "nomodule" est reserve aux vieux navigateurs
+        if (!module && !type.empty() && type.find("javascript") == std::string::npos) continue;
+        if (lowTag.find(" nomodule") != std::string::npos) continue;
+        Script s{"", "", module, index};
+        const std::string src = value(tag, lowTag, "src");
+        if (!src.empty()) {
+            s.url = safeUrl(src);
+            if (s.url.empty()) continue;
+        } else s.code = page.substr(open + 1, close - open - 1);
+        if (module || (!s.url.empty() && lowTag.find(" defer") != std::string::npos)) later.push_back(s);
+        else start(s);
     }
+    for (const Script &s : later) start(s);
+    eval("__current(-1);");
     for (const std::string &file : addons) {
         FILE *f = fopen(file.c_str(), "r");
         std::string code;
@@ -508,24 +872,64 @@ static void run(const litehtml::document::ptr &d, const std::string &url, const 
 
 // A appeler a chaque image : fait avancer les minuteurs
 static void tick() {
+    if (needsStack()) return onStack([] { tick(); });
     static Uint32 last = 0;
-    if (!ctx || SDL_GetTicks() - last < 100) return;
+    threads::reap(); // fils des pages quittees
+    // YouTube pendant la lecture : ses minuteurs moins souvent, pour ne pas faire saccader l'image
+    if (!ctx || SDL_GetTicks() - last < (bigStack && videoState.active ? 500u : lively() || framesOn ? 30u : 100u)) return;
     last = SDL_GetTicks();
+    static Uint32 saved = 0;
+    if (SDL_GetTicks() - saved > 3000) { flush(); saved = SDL_GetTicks(); }
+    deliver();
     eval("__tick();", 150);
     pending();
+    tickFrames();
 }
 
 // Clic sur un element ; renvoie true si la page annule l'action normale (lien, formulaire)
 static bool click(litehtml::element::ptr e) {
+    if (needsStack()) {
+        bool prevented = false;
+        onStack([&] { prevented = click(e); });
+        return prevented;
+    }
     while (e && (!e->get_tagName() || !*e->get_tagName())) e = e->parent(); // texte -> element
     if (!ctx || !e) return false;
-    bool prevented = eval("__dispatch(" + std::to_string(idOf(e)) + ", 'click');", 1000);
+    const std::string id = std::to_string(idOf(e));
+    gesture = true;
+    eval("__dispatch(" + id + ", 'mousedown'); __dispatch(" + id + ", 'mouseup');", 1000);
+    bool prevented = eval("__dispatch(" + id + ", 'click');", 1000);
     pending();
+    gesture = false;
     return prevented;
+}
+// Previent les lecteurs de la page (play, pause, timeupdate, fullscreenchange...)
+static void videoEvent(const char *name) {
+    if (needsStack()) return onStack([&] { videoEvent(name); });
+    if (!ctx) return;
+    eval(std::string("__videoEvent('") + name + "');", 200);
+    pending();
+}
+
+// Ou la page a ete touchee, pour les jeux et les dessins
+static void pointer(int x, int y) {
+    if (needsStack()) return onStack([&] { pointer(x, y); });
+    if (ctx) eval("__px = " + std::to_string(x) + "; __py = " + std::to_string(y) + ";", 100);
+}
+
+// Choix fait dans une liste <select>
+static void changed(const litehtml::element::ptr &e) {
+    if (needsStack()) return onStack([&] { changed(e); });
+    if (!ctx || !e) return;
+    gesture = true;
+    eval("__chosen(" + std::to_string(idOf(e)) + ");", 1000);
+    pending();
+    gesture = false;
 }
 
 // Texte saisi dans un champ
 static void input(const litehtml::element::ptr &e, const std::string &value) {
+    if (needsStack()) return onStack([&] { input(e, value); });
     if (!ctx || !e) return;
     deadline = SDL_GetTicks() + 1000;
     JSValue global = JS_GetGlobalObject(ctx);
@@ -534,4 +938,5 @@ static void input(const litehtml::element::ptr &e, const std::string &value) {
     eval("__value(" + std::to_string(idOf(e)) + ", __typed);");
     pending();
 }
+#include "frames.h"
 }

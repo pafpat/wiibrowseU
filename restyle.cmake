@@ -48,3 +48,22 @@ namespace litehtml
 } // namespace litehtml
 ]==])
 endif()
+
+# wwwiiu : donne acces aux attributs d'une balise (pour innerHTML / outerHTML en JavaScript)
+file(READ "${litehtml_SOURCE_DIR}/include/litehtml/element.h" element_h)
+if(NOT element_h MATCHES "html_attributes")
+    string(REGEX REPLACE "(virtual std::string[ \t]+dump_get_name\\(\\);)"
+        "virtual const attributes_list* html_attributes() const { return nullptr; }\n        \\1" element_h "${element_h}")
+    file(WRITE "${litehtml_SOURCE_DIR}/include/litehtml/element.h" "${element_h}")
+    file(READ "${litehtml_SOURCE_DIR}/include/litehtml/html_tag.h" tag_h)
+    string(REPLACE "using ptr = std::shared_ptr<html_tag>;"
+        "using ptr = std::shared_ptr<html_tag>;\n        const attributes_list* html_attributes() const override { return &m_attrs; }" tag_h "${tag_h}")
+    file(WRITE "${litehtml_SOURCE_DIR}/include/litehtml/html_tag.h" "${tag_h}")
+endif()
+
+# wwwiiu : restyle() repasse par parse_attributes, qui ajoutait le texte des <option> a celui d'avant
+file(READ "${litehtml_SOURCE_DIR}/src/el_option.cpp" option_cpp)
+if(NOT option_cpp MATCHES "m_label.clear")
+    string(REPLACE "get_text(m_label);" "m_label.clear();\n        get_text(m_label);" option_cpp "${option_cpp}")
+    file(WRITE "${litehtml_SOURCE_DIR}/src/el_option.cpp" "${option_cpp}")
+endif()

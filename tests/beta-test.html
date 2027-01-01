@@ -1,0 +1,79 @@
+<!DOCTYPE html><meta charset="utf-8"><title>Test des cles beta</title><pre id="o"></pre><script>
+// Canal beta de wwwiiu (Cloudflare Worker). Liaison KV attendue : BETA
+//   key:<CLE>     -> nom du testeur          (cree a la main : la cle est valable)
+//   bound:<CLE>   -> empreinte de la console (cree a la premiere utilisation)
+//   file:<NOM>    -> version.txt, name.txt et wwwiiu.wuhb de la beta
+// L'application envoie les en-tetes X-Beta-Key et X-Beta-Device (64 caracteres hexadecimaux).
+
+const FILES = { 'version.txt': 'text/plain', 'name.txt': 'text/plain', 'wwwiiu.wuhb': 'application/octet-stream' };
+
+// une cle = 64 signes, chiffres et lettres majuscules ; minuscules, espaces et tirets sont acceptes
+function normalizeKey(text) {
+  const s = String(text || '').toUpperCase().replace(/[\s-]/g, '');
+  return /^[0-9A-Z]{64}$/.test(s) ? s : null;
+}
+
+function refuse(status, reason) {
+  return new Response(reason + '\n', { status, headers: { 'Cache-Control': 'no-store' } });
+}
+
+async function onRequest({ request, env, params }) {
+  if (request.method !== 'GET') return refuse(405, 'method');
+  const name = String(params.file);
+  if (!Object.prototype.hasOwnProperty.call(FILES, name)) return refuse(404, 'file');
+
+  const key = normalizeKey(request.headers.get('X-Beta-Key'));
+  const device = String(request.headers.get('X-Beta-Device') || '').toLowerCase();
+  if (!key || !/^[0-9a-f]{64}$/.test(device)) return refuse(403, 'invalid');
+  if (await env.BETA.get('key:' + key) === null) return refuse(403, 'unknown');
+
+  const bound = await env.BETA.get('bound:' + key);
+  if (bound === null) await env.BETA.put('bound:' + key, device); // premiere utilisation
+  else if (bound !== device) return refuse(403, 'used');
+
+  const body = await env.BETA.get('file:' + name, 'arrayBuffer');
+  if (body === null) return refuse(404, 'empty');
+  return new Response(body, { headers: { 'Content-Type': FILES[name], 'Cache-Control': 'no-store' } });
+}
+
+const ABC = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+function pick(set, n) {
+  const limit = 256 - 256 % set.length;
+  let s = '';
+  while (s.length < n) {
+    const v = crypto.getRandomValues(new Uint8Array(1))[0];
+    if (v < limit) s += set[v % set.length];
+  }
+  return s;
+}
+function newKey() { return pick(ABC, 64); }
+const store = new Map([['file:version.txt', '45'], ['file:name.txt', '45 b0.042-3'], ['file:wwwiiu.wuhb', 'WUHB']]);
+const env = { BETA: { get: async k => store.has(k) ? store.get(k) : null, put: async (k, v) => { store.set(k, v); } } };
+const A = 'a'.repeat(64), B = 'b'.repeat(64);
+async function ask(key, device, file = 'version.txt') {
+  const r = await onRequest({ request: new Request('https://x/beta/' + file, { headers: { 'X-Beta-Key': key, 'X-Beta-Device': device } }), env, params: { file } });
+  return r.status + ' ' + (await r.text()).trim();
+}
+(async () => {
+  const k = newKey(), out = [];
+  const check = (name, got, want) => out.push((got === want ? 'OK   ' : 'ECHEC ' + got + ' : ') + name);
+  check('forme de la cle', String(/^[0-9A-Z]{64}$/.test(k) && normalizeKey(k) === k), 'true');
+  check('1000 cles differentes', String(new Set(Array.from({length: 1000}, newKey)).size), '1000');
+  check('cle non enregistree', await ask(k, A), '403 unknown');
+  store.set('key:' + k, 'ami');
+  check('premiere activation', await ask(k, A), '200 45');
+  check('meme console', await ask(k, A), '200 45');
+  check('autre console', await ask(k, B), '403 used');
+  check('minuscules acceptees', await ask(k.toLowerCase(), A), '200 45');
+  check('cle incomplete refusee', await ask(k.slice(1), A), '403 invalid');
+  check('fichier wuhb', await ask(k, A, 'wwwiiu.wuhb'), '200 WUHB');
+  check('fichier du nom', await ask(k, A, 'name.txt'), '200 45 b0.042-3');
+  check('fichier interdit', await ask(k, A, 'key:' + k), '404 file');
+  check('empreinte invalide', await ask(k, 'abc'), '403 invalid');
+  store.delete('bound:' + k);
+  check('cle liberee', await ask(k, B), '200 45');
+  store.delete('key:' + k);
+  check('cle desactivee', await ask(k, B), '403 unknown');
+  document.getElementById('o').textContent = out.join('\n');
+})();
+</script>

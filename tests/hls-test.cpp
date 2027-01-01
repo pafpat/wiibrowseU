@@ -50,5 +50,6 @@ int main(int argc, char **argv) {
     for (size_t i = 1; i < times.size(); i++) { gap = std::max(gap, times[i] - times[i - 1]); same += times[i] - times[i - 1] < 0.001; }
     printf("commencant par AUD=%zu, AUD au total=%zu, ecart max entre images=%.3f s, heures en double=%zu\n", aud, delimiters, gap, same);
     printf("sps=%d : %dx%d profil %d niveau %d\n", got, sps.width, sps.height, sps.profile, sps.level);
+    printf("son : %zu trames AAC de %.2f a %.2f s\n", demux.audio.size(), demux.audio.empty() ? 0 : demux.audio.front().time, demux.audio.empty() ? 0 : demux.audio.back().time);
     return 0;
 }
